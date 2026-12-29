@@ -1,0 +1,157 @@
+# frozen_string_literal: true
+
+require_relative "test_helper"
+require "open3"
+
+# End-to-end harness for action.yml's run script: test/fixtures/action_harness.sh
+# extracts the script from the YAML and executes it the way GitHub does
+# (bash -e -o pipefail) against a stub mutineer binary. Scenarios cover the
+# PR-base resolution chain (event-payload sha, branch-tip fallback,
+# pull_request_target guard, since: none), report freshness vs staleness,
+# summary/annotation rendering (workflow-command escaping included), the
+# extra-args --format/--output guard, the old-format id warning (#126), and a
+# failing run whose output and baseline are the same file (#160). The stub
+# answers `mutineer config` with the real CLI, a fixed value, or as an older
+# release without that command (#394). One table of unusual path names runs
+# through every path input (#401). The install step pins 1.x when the
+# version input is blank, and a 2.x gem stops the run (#633). A glob that
+# bash leaves as typed stops the run on a gem older than 1.9.0 (#646).
+class ActionHarnessTest < Minitest::Test
+  HARNESS = File.expand_path("fixtures/action_harness.sh", __dir__)
+
+  def test_action_run_script_scenarios
+    %w[bash git jq].each do |tool|
+      skip "#{tool} not on PATH" unless system("command -v #{tool} >/dev/null 2>&1")
+    end
+    # The Action copies the CLI's glob marks (#646); pass them from the CLI,
+    # so a change there fails the harness until the Action follows.
+    marks = (32..126).map(&:chr).grep(Mutineer::Pairing::TEST_GLOB_MARK).join
+    out, err, status = Open3.capture3({ "MARKS" => marks }, "bash", HARNESS)
+    assert status.success?, "harness exited #{status.exitstatus}\nstdout:\n#{out}\nstderr:\n#{err}"
+    refute_match(/FAIL:/, out, "harness reported failures:\n#{out}")
+
+    { "case1" => 1, "case1c" => 0, "case1d" => 0, "case1e" => 0, "case1f" => 0, "case2" => 0, "case3" => 1, "case3b" => 1, "case4" => 1,
+      "case5" => 1, "case6" => 2, "case7" => 1, "case8" => 2, "case8b" => 2, "case9" => 0,
+      "case10" => 1, "case11" => 2, "case11b" => 2, "case12" => 1,
+      "case13" => 2, "case5b" => 2, "case14" => 2, "case14b" => 2, "case15" => 1,
+      "case16" => 2, "case17" => 2, "case17b" => 2, "case18" => 0, "case18b" => 2, "case18c" => 0,
+      "case18d" => 0, "case18i" => 0, "case18e" => 0, "case18f" => 0, "case18g" => 0, "case18h" => 0,
+      "case13b" => 2, "case14c" => 2, "case21" => 2, "case21b" => 2, "case21c" => 0,
+      "case21d" => 2, "case21e" => 2, "case22d" => 0, "case22e" => 0, "case22" => 2 }.each do |c, code|
+      assert_includes out, "#{c}: exit=#{code}", "#{c} exit code drifted:\n#{out}"
+    end
+    assert_includes out, "OK: abbreviation rejected"
+    assert_includes out, "OK: caller output delivered"
+    assert_includes out, "OK: report output names caller path"
+    assert_includes out, "OK: trailing-newline baseline kept"
+    assert_includes out, "OK: trailing-newline path rejected before running"
+    assert_includes out, "OK: cache dir created"
+    assert_includes out, "OK: output delivered into fresh cache dir"
+    assert_includes out, "OK: non-cache missing parent rejected"
+    assert_includes out, "OK: yml cache dir created"
+    assert_includes out, "OK: output delivered into yml cache dir"
+    assert_includes out, "OK: newline-ended cache dir created"
+    assert_includes out, "OK: no truncated cache dir"
+    assert_includes out, "OK: extra-args cache dir created"
+    assert_includes out, "OK: extra-args = cache dir created"
+    assert_includes out, "OK: short-form cache dir created"
+    assert_includes out, "OK: CLI-named cache dir created"
+    assert_includes out, "OK: fallback cache dir created"
+    assert_includes out, "OK: CLI-named baseline kept"
+    assert_includes out, "OK: CLI-named baseline rejected before running"
+    assert_includes out, "OK: fallback baseline kept"
+    assert_includes out, "OK: fallback baseline rejected before running"
+    assert_includes out, "OK: scoped to base.sha"
+    assert_includes out, "OK: stale file NOT deleted (baseline-safe)"
+    assert_includes out, "OK: rejected before running"
+    assert_includes out, "OK: preflight exit sets exit-code=2" # #584
+    assert_includes out, "OK: case11 preflight sets exit-code=2"
+    assert_includes out, "OK: case13 preflight sets exit-code=2"
+    assert_includes out, "OK: case18b preflight sets exit-code=2"
+    assert_includes out, "OK: case5b preflight sets exit-code=2"
+    assert_includes out, "OK: blank version installs ~> 1.0" # #633
+    assert_includes out, "OK: written version passed as given"
+    assert_includes out, "OK: 2.x message names @v2"
+    assert_includes out, "OK: case21 preflight sets exit-code=2"
+    assert_includes out, "OK: a 2.x gem never runs"
+    assert_includes out, "OK: Gemfile 2.x message names @v2"
+    assert_includes out, "OK: gem-install 2.x message names the self-hosted way out"
+    assert_includes out, "OK: Gemfile 2.x message gives no uninstall advice"
+    assert_includes out, "OK: glob message names 1.9.0" # #646
+    assert_includes out, "OK: case22 preflight sets exit-code=2"
+    assert_includes out, "OK: a ~/ test file with a bracket runs on 1.8.0"
+    assert_includes out, "OK: a failed version probe skips the glob check"
+    assert_includes out, "OK: a failed version probe warns"
+    assert_includes out, "OK: a failed version probe skips the since floor"
+    assert_includes out, "OK: a failed version probe skips the PR since floor"
+    # Each mark gives two rows (old gem stops, 1.9.0 runs), plus 5 plain
+    # characters and 4 paths that must not stop the run.
+    assert_equal (marks.size * 2) + 9, out.scan("GLOB-OK:").size, "a glob row did not pass:\n#{out}"
+    assert_includes out, "OK: passing-run warnings"
+    assert_includes out, "OK: dropped summary line"
+    assert_includes out, "OK: dropped copy id on the survivor"
+    assert_includes out, "OK: dropped copy id on the annotation"
+    assert_includes out, "OK: old report has no dropped line"
+    assert_includes out, "OK: unpaired summary line"
+    assert_includes out, "OK: no not-counted part when every source is counted"
+    assert_includes out, "OK: unpaired hint keeps pairing for the other sources"
+    assert_includes out, "OK: unpaired line names the uncounted source"
+    assert_includes out, "OK: no unpaired line at zero"
+    assert_includes out, "OK: old report has no unpaired line"
+    assert_includes out, "OK: scoped unpaired line names changed lines"
+    assert_includes out, "OK: no errors on passing run"
+    assert_includes out, "OK: one old-format id warning"
+    assert_includes out, "OK: no old-format id warning when the report has no counts"
+    assert_includes out, "OK: same-file baseline kept"
+    assert_includes out, "OK: same file rejected before running"
+    assert_includes out, "OK: same-file message names the CLI"
+    assert_includes out, "OK: hard-link baseline kept"
+    assert_includes out, "OK: hard link rejected before running"
+    assert_includes out, "OK: distinct baseline kept"
+    assert_includes out, "OK: distinct output delivered"
+    assert_includes out, "OK: yml baseline kept"
+    assert_includes out, "OK: yml baseline rejected before running"
+    assert_includes out, "OK: extra-args baseline kept"
+    assert_includes out, "OK: extra-args baseline rejected before running"
+    assert_includes out, "OK: abbreviated baseline kept"
+    assert_includes out, "OK: abbreviated baseline rejected before running"
+    assert_includes out, "OK: yml baseline left in place"
+    assert_includes out, "OK: different output still delivered"
+    assert_includes out, "OK: numeric baseline kept"
+    assert_includes out, "OK: numeric baseline rejected before running"
+    assert_includes out, "OK: escaped-path baseline kept"
+    assert_includes out, "OK: escaped path rejected before running"
+    assert_includes out, "a%25b%0Ac.json"
+    assert_includes out, "Old ignore entries matched: 2.", "old-format ignore count missing"
+    assert_includes out, "Baseline survivors matched only by an old id: 3.", "old-format baseline count missing"
+    assert_includes out, "::error file=lib/we%2Cird%3Aname.rb", "property escaping regressed"
+    assert_includes out, "100%25", "msg percent-escaping of the survivor token regressed"
+    refute_match(/::(?:error|warning)[^\n]*<\n/, out, "msg must collapse newlines in the survivor token")
+
+    # Exit codes alone cannot discriminate the scoping scenarios (a regressed
+    # branch keeps the same code), so assert each case's decisive line.
+    sections = out.split(/^== /)
+    sec = ->(prefix) do
+      sections.find { |x| x.start_with?(prefix) } || flunk("missing section #{prefix}:\n#{out}")
+    end
+    # Compare against the invocation line only: the section TITLES name the
+    # flags they are about, so matching the whole section would self-trigger.
+    args_of = ->(prefix) { sec.call(prefix)[/STUB-ARGS:.*/] || "" }
+    assert_includes args_of.call("3b:"), "--since origin/main", "branch-tip fallback regressed"
+    refute_includes args_of.call("4:"), "--since", "pull_request_target must not be scoped"
+    assert_includes args_of.call("5:"), "--no-since", "since: none must pass --no-since through"
+    refute_includes args_of.call("5:"), "--since origin", "since: none must not also scope"
+    assert_includes sec.call("7:"), "file=sub/lib/calc.rb", "working-directory prefix regressed"
+
+    # #401: every cell of the unusual-path table ran. 5 names x 5 rows, plus
+    # 3 names x 2 extra-args rows; the rest are known gaps with an issue.
+    table = sec.call("19:")
+    gaps = table.scan(/TABLE-GAP: (\S+)/).flatten
+    assert_equal [], gaps, "known gaps drifted:\n#{table}"
+    assert_equal 36 - gaps.size, table.scan("TABLE-OK:").size, "a table cell did not run:\n#{table}"
+    near = sec.call("19b:")
+    assert_includes near, "OK: newline parent is not the cache dir"
+    assert_includes near, "OK: newline cache dir created"
+    refute_includes near, "FAIL:"
+  end
+end

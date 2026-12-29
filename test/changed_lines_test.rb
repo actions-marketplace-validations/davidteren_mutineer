@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "test_helper"
+require "tmpdir"
 
 class ChangedLinesTest < Minitest::Test
   CL = Mutineer::ChangedLines
@@ -8,6 +9,19 @@ class ChangedLinesTest < Minitest::Test
   def test_parse_single_hunk_with_count
     diff = "@@ -1,0 +5,3 @@\n+a\n+b\n+c\n"
     assert_equal Set[5, 6, 7], CL.parse(diff)
+  end
+
+  # A failed per-file diff must warn, never silently mean "no changed lines" —
+  # under --since that silence would drop every mutant for the file untraced.
+  def test_git_diff_failure_warns_and_returns_empty
+    Dir.mktmpdir do |not_a_repo|
+      out = nil
+      _stdout, err = capture_io do
+        out = CL.git_diff("HEAD", File.join(not_a_repo, "f.rb"), not_a_repo)
+      end
+      assert_equal "", out
+      assert_match(/git diff failed for .*f\.rb; its lines will not be mutated/, err)
+    end
   end
 
   def test_parse_hunk_without_new_count_means_one_line
@@ -71,5 +85,135 @@ class ChangedLinesTest < Minitest::Test
     runner = ->(_ref, _abs, _root) { "" }
     result = CL.for(ref: "main", files: ["lib/x.rb"], project_root: "/proj", runner: runner)
     assert_equal Set.new, result["/proj/lib/x.rb"]
+  end
+
+  # An untracked file has no git diff but every line is new. Read as "no changed
+  # lines" it would leave --since with no mutants and a passing gate.
+  def test_git_diff_untracked_file_marks_every_line_changed
+    in_repo do |root|
+      File.write(File.join(root, "new.rb"), "a\nb\nc\n")
+      assert_equal Set[1, 2, 3], CL.parse(CL.git_diff("HEAD", File.join(root, "new.rb"), root))
+    end
+  end
+
+  def test_git_diff_tracked_unchanged_file_has_no_changed_lines
+    in_repo do |root|
+      assert_equal Set.new, CL.parse(CL.git_diff("HEAD", File.join(root, "old.rb"), root))
+    end
+  end
+
+  # A file that Git ignores, such as generated code in a directory run, is left
+  # out on purpose. Another untracked file is new, so every line counts. The
+  # skip warns, so it does not look like a file with no changes.
+  def test_git_diff_skips_ignored_files_but_keeps_untracked_files
+    in_repo do |root|
+      File.write(File.join(root, ".gitignore"), "*.rb\n!new.rb\n")
+      File.write(File.join(root, "generated.rb"), "a\nb\n")
+      File.write(File.join(root, "new.rb"), "a\nb\n")
+      map = nil
+      _stdout, err = capture_io do
+        map = CL.for(ref: "HEAD", files: %w[generated.rb new.rb], project_root: root)
+      end
+      assert_empty map.fetch(File.join(root, "generated.rb"))
+      assert_equal Set[1, 2], map.fetch(File.join(root, "new.rb"))
+      assert_match(/generated\.rb is ignored by Git; its lines will not be mutated/, err)
+      refute_match(/new\.rb/, err)
+
+      File.write(File.join(root, "old.rb"), "1\nchanged\n3\n")
+      assert_equal Set[2], CL.parse(CL.git_diff("HEAD", File.join(root, "old.rb"), root))
+    end
+  end
+
+  # `.git/info/exclude` is the local ignore file that is not committed.
+  def test_git_diff_respects_repository_exclude_rules
+    in_repo do |root|
+      File.write(File.join(root, ".git/info/exclude"), "local.rb\n")
+      File.write(File.join(root, "local.rb"), "a\n")
+      diff = nil
+      _stdout, err = capture_io { diff = CL.git_diff("HEAD", File.join(root, "local.rb"), root) }
+      assert_empty CL.parse(diff)
+      assert_match(/local\.rb is ignored by Git/, err)
+    end
+  end
+
+  # `git check-ignore` exits 128 for a path beyond a symlink, so it cannot say
+  # whether Git ignores the file. The file is scored in full, as before.
+  def test_git_diff_scores_an_untracked_file_beyond_a_symlink_in_full
+    in_repo do |root|
+      Dir.mkdir(File.join(root, "real"))
+      File.symlink("real", File.join(root, "link"))
+      File.write(File.join(root, "real/new.rb"), "a\nb\n")
+      assert_equal Set[1, 2], CL.parse(CL.git_diff("HEAD", File.join(root, "link/new.rb"), root))
+    end
+  end
+
+  def test_git_diff_tracked_modified_file_reports_only_changed_lines
+    in_repo do |root|
+      File.write(File.join(root, "old.rb"), "1\n2 changed\n3\n")
+      assert_equal Set[2], CL.parse(CL.git_diff("HEAD", File.join(root, "old.rb"), root))
+    end
+  end
+
+  # #303: with LANG unset the diff text is US-ASCII. A changed non-ASCII line
+  # must not break the hunk parse.
+  def test_git_diff_of_a_non_ascii_line_parses_under_an_ascii_locale
+    in_repo do |root|
+      File.write(File.join(root, "old.rb"), "1\n2 caf\u00e9\n3\n")
+      lines = with_ascii_default_external { CL.parse(CL.git_diff("HEAD", File.join(root, "old.rb"), root)) }
+      assert_equal Set[2], lines
+    end
+  end
+
+  # The ref still has the path, so git prints only a deletion hunk for the new file.
+  def test_git_diff_rewritten_after_deletion_marks_every_line_changed
+    in_repo do |root|
+      git(root, "rm", "-q", "old.rb")
+      git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop")
+      File.write(File.join(root, "old.rb"), "x\ny\nz\n")
+      assert_equal Set[1, 2, 3], CL.parse(CL.git_diff("HEAD~1", File.join(root, "old.rb"), root))
+    end
+  end
+
+  def test_git_diff_bracket_in_name_is_not_a_glob
+    in_repo do |root|
+      File.write(File.join(root, "file1.rb"), "a\n")
+      git(root, "add", "file1.rb")
+      File.write(File.join(root, "file[1].rb"), "a\nb\n")
+      assert_equal Set[1, 2], CL.parse(CL.git_diff("HEAD", File.join(root, "file[1].rb"), root))
+    end
+  end
+
+  def test_git_diff_empty_untracked_file_has_no_changed_lines
+    in_repo do |root|
+      File.write(File.join(root, "empty.rb"), "")
+      assert_equal "", CL.git_diff("HEAD", File.join(root, "empty.rb"), root)
+    end
+  end
+
+  def test_git_diff_unreadable_untracked_file_warns_about_the_read
+    in_repo do |root|
+      dir = File.join(root, "dir.rb")
+      Dir.mkdir(dir)
+      result = nil
+      _out, err = capture_io { result = CL.git_diff("HEAD", dir, root) }
+      assert_equal "", result
+      assert_match(/cannot read .*dir\.rb \(Errno::EISDIR\)/, err)
+    end
+  end
+
+  private
+
+  def git(root, *args)
+    assert system("git", "-C", root, *args, out: File::NULL, err: File::NULL), "git #{args.first}"
+  end
+
+  def in_repo
+    Dir.mktmpdir do |root|
+      File.write(File.join(root, "old.rb"), "1\n2\n3\n")
+      [%w[init -q], %w[add old.rb], %w[-c user.name=t -c user.email=t@t commit -qm base]].each do |args|
+        assert system("git", "-C", root, *args, out: File::NULL, err: File::NULL), "git #{args.first}"
+      end
+      yield root
+    end
   end
 end

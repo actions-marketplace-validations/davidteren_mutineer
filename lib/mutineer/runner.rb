@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "fileutils"
+require "pathname"
+require "rbconfig"
 require_relative "parser"
 require_relative "project"
 require_relative "result"
@@ -7,16 +10,47 @@ require_relative "isolation"
 require_relative "minitest_integration"
 require_relative "test_runners"
 require_relative "coverage_map"
-require_relative "changed_lines"
 require_relative "mutator_registry"
 require_relative "worker_pool"
-require_relative "mutant_id"
+require_relative "progress"
+require_relative "project_path"
 require_relative "file_swap"
 require_relative "external_backend"
 require_relative "daemon_backend"
-require "set"
+require_relative "reach_probe"
+require_relative "job_plan"
+require_relative "rails_run_env"
+require_relative "redaction"
+require_relative "database_urls"
+require_relative "output_filter"
 
 module Mutineer
+  # Raised when the tool process cannot load a project file: the boot file, a
+  # standalone source, or a `--require` path. The message is redacted and the
+  # original exception is not kept as `cause`, so neither can show the
+  # DATABASE_URL password. The CLI maps it to a runtime error (exit 1).
+  class ProjectLoadError < StandardError
+    # @return [Array<String>] the redacted `Class: message` of each exception
+    #   in the original `cause` chain, outermost first.
+    attr_reader :causes
+
+    # @return [String, nil] an extra line when a source raises NameError
+    #   (including NoMethodError) and the run has no boot file. Nil for
+    #   every other load failure, including a NameError in the boot file
+    #   or a `require:` file.
+    attr_reader :hint
+
+    # @param message [String] the redacted message.
+    # @param causes [Array<String>] see {#causes}.
+    # @param hint [String, nil] see {#hint}.
+    # @return [ProjectLoadError]
+    def initialize(message, causes: [], hint: nil)
+      super(message)
+      @causes = causes
+      @hint = hint
+    end
+  end
+
   # Orchestrates one mutation end-to-end: apply it textually, validate the
   # result, select its covering test files from the coverage map, then run only
   # those against the mutated source in an isolated child process (strategy
@@ -27,30 +61,160 @@ module Mutineer
   # a mutation whose line no test exercises is :no_coverage (no fork); otherwise
   # exactly the covering test files run in the child.
   class Runner
+    # Seconds a pool worker gets on top of the per-mutant timeout, for the parse
+    # and the selection around the test run. Wide, so that a slow worker on a
+    # busy machine is never stopped: it only ends a worker that hangs (#774).
+    WORKER_MARGIN = 60
+
     # Full orchestration: resolve operators, discover subjects, build the
     # coverage map, run every mutation, and aggregate. Returns
-    # [AggregateResult, source_map]. The CLI then reports + applies the exit code;
-    # the integration test asserts directly on the AggregateResult.
+    # [AggregateResult, source_map, extras], where extras is the hash
+    # {JobPlan.collect_jobs} returns (`:legacy_ignore_matches`, `:id_map`,
+    # `:dropped_id_map`, `:copies`, `:declined`, `:subjects`, `:unmutated_subjects`), plus
+    # `:unscoped_mutants` under `--since`, and `:callback_growth`: each class and file
+    # whose callback count grew after a reload (#479), empty under redefine, and
+    # nil when a reload or `--daemon` run could not create its log, so it checked
+    # nothing (#505). A `--test-command` run leaves that key out: it does not
+    # reload, so read it with `fetch(:callback_growth, [])`.
+    # A `capture_only` run (#739) runs no mutant and returns other extras:
+    # `:capture_only` (true) and `:failed_test_files` (the test files whose
+    # capture failed). An in-process one leaves `:callback_growth` out too.
+    # The CLI then reports + applies the exit code; the integration test asserts
+    # directly on the AggregateResult.
     #
     # The parent process `require`s each source file so its classes exist; forked
     # children inherit them, so a covering test file's own require_relative of the
     # source is a no-op and does not clobber the mutated `load` (spec §7).
     #
     # @param config [Mutineer::Config] run configuration.
-    # @return [Array(Mutineer::AggregateResult, Hash<String, String>)] aggregate and source map.
+    # @return [Array(Mutineer::AggregateResult, Hash<String, String>, Hash)] aggregate,
+    #   source map, and run extras.
     def self.execute(config)
+      # Rails reads PARALLEL_WORKERS when a test helper calls parallelize.
+      # Set it before any boot or child spawn, then put the caller's value back.
+      # The ensure below reads these. Set them before anything that can raise.
+      filter_owned = false
+      urls_owned = false
+      previous_parallel_workers = ENV["PARALLEL_WORKERS"]
+      RailsRunEnv.pin_process!
+      # The CLI installs the filter first and owns it for the report that
+      # follows this method. A library caller owns it for the run itself.
+      # Direct writes from a fork or a subprocess then go through the pipe (#341).
+      case OutputFilter.install
+      when :started
+        filter_owned = true
+      when :failed
+        raise "cannot redirect stdout and stderr for redaction"
+      end
+      if Redaction.extra_urls.empty?
+        Redaction.extra_urls = DatabaseUrls.from_files(config.project_root)
+        urls_owned = true
+      end
       operator_classes = MutatorRegistry.resolve(config.operators || MutatorRegistry::DEFAULT_NAMES)
 
       # External backend: run the suite as a subprocess in the app's own runtime.
       # It does no in-process boot/require or coverage build, so branch before any
       # of that. The in-process path below is untouched.
+      # The CLI exits 2 first; a library caller gets the same refusal (#739).
+      if config.capture_only && (config.test_command || JobPlan.coverage_from_reused?(config))
+        raise ConfigError, "capture_only cannot be combined with test_command or a reused coverage_from"
+      end
       return execute_external(config, operator_classes) if config.test_command
 
       # Daemon backend: boot the app ONCE in a persistent subprocess under the
       # app's bundle and fork per mutant. Tool-side we only discover jobs + build
       # payloads (Prism), so branch before any in-process boot.
-      return DaemonBackend.execute(config, operator_classes) if config.daemon
+      # #479: each reload child logs a class whose callback count grew, and
+      # the run returns them once each in extras[:callback_growth].
+      checks_growth = config.daemon || config.strategy == "reload"
+      growth_log = JobPlan.create_callback_growth_log if checks_growth
+      ReloadGuards.callback_growth_log = growth_log
 
+      if config.daemon
+        # The daemon loads these files itself and would report a missing one as
+        # a boot failure (exit 1). Check here so it stays a usage error (exit 2),
+        # as it is in process.
+        check_boot_files!(config)
+        result = DaemonBackend.execute(config, operator_classes)
+        result[2][:callback_growth] = callback_growth(growth_log, checks_growth, config.project_root)
+        return result
+      end
+
+      # Both strategies (whole-file reload and redefine, #279) write
+      # .mutineer_mutant*.rb into each source dir. Redefine falls back to the
+      # system temp dir for a read-only source dir, which this sweep does not
+      # reach; the OS cleans it, as in 1.x. The snippet rewrites `__dir__`,
+      # `__FILE__`, and `require_relative` to the original file, so that
+      # fallback does not false-kill (#339). A SIGKILL'd child skips the
+      # tempfile's ensure-unlink, orphaning it. `ensure` is unreliable vs
+      # SIGKILL, so the PARENT sweeps each source dir before and after the run.
+      # Orphans are impossible after a normal run. The first sweep runs before
+      # the boot: a file an older version left without the dot would stop
+      # Zeitwerk (#253).
+      dirs = JobPlan.source_dirs(config)
+      JobPlan.sweep_orphans(dirs)
+      # A `--since` run with no changed mutant has nothing to execute. Collect
+      # and scope once before loading the app or capturing coverage so an empty
+      # scope can return without paying for a full clean-suite run. Nonempty
+      # scopes reuse this work after coverage capture instead of repeating source
+      # discovery, parsing, and git diff. With `since_paired_tests`, a nonempty
+      # scope then keeps only the tests paired with the sources that have a job
+      # (#496). Every source still loads.
+      since_scope = nil
+      # A capture-only run captures every source, so it ignores --since (#739).
+      if config.since && !config.capture_only
+        # The empty-scope return skips the later require calls, so keep missing
+        # boot and --require paths as usage errors on that path too.
+        check_boot_files!(config)
+
+        since_jobs, since_ignored, since_source_map, since_extras =
+          JobPlan.collect_jobs(config, operator_classes)
+        since_jobs, since_ignored, since_extras[:unscoped_mutants] =
+          JobPlan.scope_since(since_jobs, since_ignored, since_source_map, config, extras: since_extras)
+        if since_jobs.empty?
+          # As the daemon path reports an empty run (#505).
+          since_extras[:callback_growth] = callback_growth(growth_log, checks_growth, config.project_root)
+          return [AggregateResult.new(since_ignored), since_source_map, since_extras]
+        end
+        narrowed = JobPlan.narrow_tests_for_since(config, since_jobs)
+        since_extras[:tests_narrowed] = !narrowed.equal?(config)
+        config = narrowed
+        since_scope = [since_jobs, since_ignored, since_source_map, since_extras]
+      end
+
+      # Before boot and `--require`, so a `config.seed=` in those files is
+      # recorded and every forked child keeps it (#282).
+      # The Minitest autorun guard is here for the same reason (#599).
+      prepare_rspec_seed!(config)
+      autorun_original = prepare_minitest_autorun!(config)
+
+      # #495: phase seconds for the report; nil for a phase the run skips.
+      timing = { boot_seconds: nil, coverage_seconds: nil, clean_check_seconds: nil, mutants_seconds: nil }
+      # Before the boot and before any source loads: a file that changes from
+      # here on is a changed file for the next run's coverage cache (#595).
+      # Taken before boot_started, so its git time is not boot time.
+      work_tree = WorkTree.record(config.project_root)
+      boot_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      # The load_path directories go on $LOAD_PATH before the boot file, the
+      # sources and the require: files load (#491). One splat keeps the
+      # written order. Then the test-helper roots go in front of them (with
+      # no boot file, lib first), in the order the capture subprocess and the
+      # daemon use, before anything loads. No include? filter: bundler or
+      # RUBYOPT may have put lib or a root behind the load_path directories.
+      # Without load_path, nothing changes here, and the roots are added
+      # later with the filter, as in earlier versions.
+      refront = !config.extra_load_paths.empty?
+      if refront
+        $LOAD_PATH.unshift(*JobPlan.extra_load_dirs(config))
+        abs_tests = config.tests.map { |t| File.expand_path(t, config.project_root) }
+        if config.boot
+          # One at a time, as DaemonServer#boot! does.
+          JobPlan.test_load_roots(abs_tests, project_root: config.project_root).each { |d| $LOAD_PATH.unshift(d) }
+        else
+          libs = config.load_paths.map { |p| File.expand_path(p, config.project_root) }
+          $LOAD_PATH.unshift(*(libs + JobPlan.test_load_roots(abs_tests, project_root: config.project_root)).uniq)
+        end
+      end
       # Boot mode: require the boot file ONCE so the app env (e.g. Rails) is booted
       # in the parent and inherited by every fork. Do NOT manually require the
       # sources. Under Zeitwerk a manual require of an autoloadable file raises;
@@ -66,51 +230,94 @@ module Mutineer
         # Coverage instruments only files loaded AFTER it starts. Start it BEFORE
         # the boot require so the entire app loaded during boot is instrumented;
         # forked children then measure each test's coverage delta against it.
+        # An earlier run in this process leaves Coverage suspended (see below).
+        # Coverage a host started is the host's: it is left running.
         require "coverage"
-        Coverage.start(lines: true) unless Coverage.running?
-        require File.expand_path(config.boot, config.project_root)
+        own_coverage = !Coverage.running?
+        case Coverage.state
+        when :idle then Coverage.start(lines: true, methods: true)
+        when :suspended then Coverage.resume
+        end
+        require_project_file(config.project_root, config.boot)
       else
-        config.sources.each { |f| require File.expand_path(f, config.project_root) }
+        # No boot file, so each source loads here, and require: files load
+        # after this loop (#217). A NameError means the source named
+        # something that is not loaded yet; the hint points at boot:, which
+        # loads first (#376).
+        config.sources.each do |f|
+          require_project_file(config.project_root, f, on_name_error: SOURCE_NEEDS_BOOT_HINT)
+        end
       end
-      config.require_paths.each { |f| require File.expand_path(f, config.project_root) }
+      config.require_paths.each { |f| require_project_file(config.project_root, f) }
+      preload_owners(config) if config.boot && config.strategy == "redefine"
+      timing[:boot_seconds] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - boot_started
 
+      coverage_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      # Under --since the mutants are known first, so the clean check runs only
+      # the tests of the sources that hold one (#594); nil keeps the wide check.
+      # --only keeps it too: it narrows the mutants, not the run's code (#722).
+      mutant_sources = since_scope[0].map { |subject,| subject.file }.uniq if since_scope && !config.only
       if config.boot
         # Rails/Minitest test files do `require "test_helper"`, which needs the
         # test root on $LOAD_PATH (`bin/rails test` adds it). Prepend each test
         # file's helper root here in the parent so loading them in the fork
         # children (both coverage capture and per-mutant) resolves.
         boot_tests = config.tests.map { |t| File.expand_path(t, config.project_root) }
-        test_load_roots(boot_tests).each { |d| $LOAD_PATH.unshift(d) unless $LOAD_PATH.include?(d) }
+        JobPlan.test_load_roots(boot_tests, project_root: config.project_root).each { |d| $LOAD_PATH.unshift(d) unless refront || $LOAD_PATH.include?(d) }
 
         # Boot mode now uses coverage selection too: capture each test's coverage
         # by forking the booted parent, then select covering tests per mutant.
         coverage_map = CoverageMap.new(
           source_paths: config.sources, test_paths: config.tests,
-          cache_dir: config.cache_dir, project_root: config.project_root,
-          load_paths: config.load_paths, framework: config.framework,
+          cache_dir: File.expand_path(config.cache_dir, config.project_root), project_root: config.project_root,
+          load_paths: config.load_paths + config.extra_load_paths, framework: config.framework,
+          extra_load_paths: config.extra_load_paths, # cache key only (#536, #539, #544)
           boot_path: File.expand_path(config.boot, config.project_root),
-          verbose: config.verbose
+          require_paths: config.require_paths, # loaded above; here only for the cache digest
+          verbose: config.verbose,
+          coverage_from: config.coverage_from && File.expand_path(config.coverage_from, config.project_root),
+          own_paths: JobPlan.own_paths(config), work_tree: work_tree, mutant_sources: mutant_sources,
+          preloaded_owners: config.strategy == "redefine", # see preload_owners above (#596)
+          capture_timeout: config.capture_timeout || CoverageMap::DEFAULT_CAPTURE_TIMEOUT
         ).build_via_fork(after_fork: (config.rails ? -> { reconnect_active_record } : nil))
+        # Nothing reads Coverage once the map is built (cache hit or not), so
+        # stop paying for it in every mutant fork (#228).
+        Coverage.suspend if own_coverage && Coverage.running?
       else
+        # As in boot mode, and with lib first as `rake test` does.
+        test_roots = JobPlan.test_load_roots(config.tests.map { |t| File.expand_path(t, config.project_root) },
+                                             project_root: config.project_root)
+        libs = config.load_paths.map { |p| File.expand_path(p, config.project_root) }
+        $LOAD_PATH.unshift(*(libs + test_roots).uniq.reject { |d| $LOAD_PATH.include?(d) }) unless refront
+        # Relative, so the cache digest does not depend on the checkout path.
+        rel_roots = test_roots.map { |d| Pathname(d).relative_path_from(File.expand_path(config.project_root)).to_s }
         coverage_map = CoverageMap.new(
           source_paths: config.sources, test_paths: config.tests,
-          cache_dir: config.cache_dir, project_root: config.project_root,
-          load_paths: config.load_paths, framework: config.framework
+          cache_dir: File.expand_path(config.cache_dir, config.project_root), project_root: config.project_root,
+          load_paths: config.load_paths + rel_roots + config.extra_load_paths, framework: config.framework,
+          extra_load_paths: config.extra_load_paths, # cache key only (#536, #539, #544)
+          require_paths: config.require_paths, verbose: config.verbose,
+          own_paths: JobPlan.own_paths(config), work_tree: work_tree, mutant_sources: mutant_sources,
+          capture_timeout: config.capture_timeout || CoverageMap::DEFAULT_CAPTURE_TIMEOUT
         ).build_or_load
+      end
+      timing[:clean_check_seconds] = coverage_map.clean_check_seconds
+      # The clean checks run inside the map build; report them apart.
+      timing[:coverage_seconds] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - coverage_started - timing[:clean_check_seconds].to_f
+      JobPlan.abort_if_unclean!(coverage_map, framework: config.framework)
+      # --capture-only (#739): the map is saved; run no mutant.
+      if config.capture_only
+        return [AggregateResult.new([]), {}, { capture_only: true, failed_test_files: coverage_map.failed_test_files }]
       end
 
       # Collect every (subject, mutation) up front so the pool can fan them out.
-      jobs, ignored_results, source_map = collect_jobs(config, operator_classes)
-
-      jobs = filter_since(jobs, source_map, config) if config.since
-
-      # Whole-file reload writes mutineer_mutant*.rb into each source dir (so
-      # require_relative resolves). A SIGKILL'd child skips the tempfile's
-      # ensure-unlink, orphaning it. `ensure` is unreliable vs SIGKILL, so the
-      # PARENT sweeps each source dir before and after the run. Orphans are
-      # impossible after a normal run.
-      dirs = source_dirs(config)
-      sweep_orphans(dirs)
+      if since_scope
+        jobs, ignored_results, source_map, extras = since_scope
+      else
+        jobs, ignored_results, source_map, extras = JobPlan.collect_jobs(config, operator_classes)
+        jobs, ignored_results, extras[:unscoped_mutants] =
+          JobPlan.scope_since(jobs, ignored_results, source_map, config, extras: extras)
+      end
 
       strategy = config.strategy
       # Fail-fast must be serial: a parallel stop_when fires on the first survivor
@@ -121,52 +328,55 @@ module Mutineer
         begin
           framework = config.framework
           stop_when = config.fail_fast ? ->(r) { r.survived? } : nil
-          bare = WorkerPool.new(jobs_n).run(jobs, stop_when: stop_when) do |subject, mutation|
+          progress  = Progress.new(jobs.size)
+          mutants_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          timeout = config.timeout || Isolation::DEFAULT_TIMEOUT
+          bare = WorkerPool.new(jobs_n).run(jobs, stop_when: stop_when, on_result: ->(_r) { progress.tick },
+                                                  deadline: timeout + WORKER_MARGIN,
+                                                  label: ->(subject, *) { subject.qualified_name }) do |subject, mutation|
             run(mutation, source_file: subject.file, coverage_map: coverage_map,
-                subject: subject, strategy: strategy, rails: config.rails, framework: framework)
+                subject: subject, strategy: strategy, rails: config.rails, framework: framework,
+                timeout: timeout, matrix: config.matrix)
           end
+          timing[:mutants_seconds] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - mutants_started unless jobs.empty?
           # The bare Results carry only status (Subjects hold live AST nodes that
           # do not marshal); reattach subject+mutation+id in the parent, in order.
           # filter_map drops nils for jobs --fail-fast left unscheduled.
-          bare.each_with_index.filter_map { |r, i| r&.with(subject: jobs[i][0], mutation: jobs[i][1], id: jobs[i][2]) }
+          share_tests(bare.each_with_index.filter_map do |r, i|
+            r = unreported_row(r) if r && config.matrix
+            r&.with(subject: jobs[i][0], mutation: jobs[i][1], id: jobs[i][2])
+          end)
         ensure
-          sweep_orphans(dirs)
+          JobPlan.sweep_orphans(dirs)
         end
 
-      [AggregateResult.new(results + ignored_results), source_map]
+      extras[:callback_growth] = callback_growth(growth_log, checks_growth, config.project_root)
+      extras[:narrowed_clean_failed] = coverage_map.narrowed_clean_failed # #728
+      extras[:timing] = timing
+      [AggregateResult.new(results + ignored_results), source_map, extras]
+    ensure
+      ReloadGuards.callback_growth_log = nil
+      File.delete(growth_log) if growth_log && File.exist?(growth_log)
+      # A caller that set PARALLEL_WORKERS keeps that value after the run.
+      RailsRunEnv.restore_process!(previous_parallel_workers)
+      OutputFilter.uninstall if filter_owned
+      # The CLI set its own list before this method and restores it. Clear
+      # only the list this call loaded.
+      Redaction.extra_urls = [] if urls_owned
+      restore_minitest_autorun!(autorun_original)
     end
 
-    # Collect every (subject, mutation, id) up front so a backend can run them.
-    # A mutant the user marked known-equivalent (inline disable-line comment or
-    # .mutineer.yml ignore id) is classified :ignored here and NEVER run. It is
-    # removed from the killed+survived denominator so a strong file reaches 100%.
-    # The stable id is computed per subject (occurrence needs the full list) and
-    # carried on every job so the parent can reattach it after the run. Shared by
-    # the in-process, external, and daemon backends so job selection can never drift.
+    # A `--matrix` error or timeout that carries no {Kills} row (the worker
+    # crashed or was stopped, or its result was lost) gets an empty, incomplete
+    # row: its tests never reported, so a blind test may have killed it, and the
+    # report must say so.
     #
-    # @return [Array(Array, Array<Result>, Hash<String,String>)] jobs, ignored, source_map.
-    def self.collect_jobs(config, operator_classes)
-      source_map = {}
-      disabled_map = {}
-      ignore_set = config.ignore.to_set
-      jobs = []
-      ignored_results = []
-      Project.discover(config.sources, only: config.only).each do |subject|
-        source = (source_map[subject.file] ||= File.read(subject.file))
-        disabled = (disabled_map[subject.file] ||= suppress_map(source))
-        mutations = operator_classes.flat_map { |klass| klass.new.mutations_for(subject, source) }
-        ids = MutantId.for_subject(subject, source, mutations)
-        mutations.each_with_index do |mutation, i|
-          id = ids[i]
-          line = source.byteslice(0, mutation.start_offset).count("\n") + 1
-          if suppressed?(mutation.operator, line, id, disabled, ignore_set)
-            ignored_results << Result.ignored.with(subject: subject, mutation: mutation, id: id)
-          else
-            jobs << [subject, mutation, id]
-          end
-        end
-      end
-      [jobs, ignored_results, source_map]
+    # @param result [Mutineer::Result] a worker's result.
+    # @return [Mutineer::Result]
+    def self.unreported_row(result)
+      return result unless (result.error? || result.timeout?) && result.kills.nil?
+
+      result.with(kills: Kills.new(killed_by: [], ran: [], complete: false))
     end
 
     # External backend orchestration. Runs each mutant's whole-file mutation on
@@ -178,160 +388,185 @@ module Mutineer
     #
     # @param config [Mutineer::Config] run configuration (test_command set).
     # @param operator_classes [Array<Class>] resolved operators.
-    # @return [Array(Mutineer::AggregateResult, Hash<String,String>)] aggregate and source map.
+    # @return [Array(Mutineer::AggregateResult, Hash<String,String>, Hash)] aggregate,
+    #   source map, and the {JobPlan.collect_jobs} extras.
     def self.execute_external(config, operator_classes)
       abs_tests = config.tests.map { |t| File.expand_path(t, config.project_root) }
-      dirs      = source_dirs(config)
+      sources   = config.sources.map { |s| FileSwap.canonical_path(File.expand_path(s, config.project_root)) }
+      dirs      = sources.map { |s| File.dirname(s) }.uniq
 
-      # Heal any file a prior hard-killed run left mutated BEFORE reading source.
-      # collect_jobs computes mutation offsets/ids from the on-disk bytes, so a
-      # still-mutated file would yield garbage offsets against the later-healed
-      # source. Heal first, then discover jobs from the clean tree.
-      FileSwap.restore_orphans(dirs)
-
-      jobs, ignored_results, source_map = collect_jobs(config, operator_classes)
-      jobs = filter_since(jobs, source_map, config) if config.since
-
-      # Nothing to mutate: return before the smoke check, which runs the whole
-      # --test set to calibrate a timeout no mutant would use (#76).
-      return [AggregateResult.new(ignored_results), source_map] if jobs.empty?
-
-      # Calibrate the per-mutant timeout from the clean run (a real suite far
-      # outlasts the 10s in-process fork budget), and abort if it is not green.
-      # 3x the clean run, floor 30s, ceiling 300s: a heuristic. The floor covers
-      # a fast suite; the ceiling bounds a hung mutant (infinite loop) so a
-      # handful cannot stall a serial run for ~45min on a slow suite.
-      smoke_elapsed = ExternalBackend.smoke_check!(config.test_command, abs_tests)
-      timeout = [[smoke_elapsed * 3, 30].max, 300].min.ceil
-
-      results = []
-      begin
-        jobs.each do |subject, mutation, id|
-          r = run_external(subject, mutation, config.test_command, abs_tests,
-                           timeout: timeout, verbose: config.verbose)
-          results << r.with(subject: subject, mutation: mutation, id: id)
-          break if config.fail_fast && r.survived? # stop at the first survivor
-        end
-      ensure
+      # Own every source before healing leftovers or reading bytes for mutation.
+      # A backup file alone is not ownership; flock is. Canonical paths so
+      # symlink aliases of one inode share one lock, independent of cache_dir.
+      FileSwap.owning(sources) do
+        # Heal any file a prior hard-killed run left mutated BEFORE reading source.
+        # collect_jobs computes mutation offsets/ids from the on-disk bytes, so a
+        # still-mutated file would yield garbage offsets against the later-healed
+        # source. Heal first, then discover jobs from the clean tree.
         FileSwap.restore_orphans(dirs)
-      end
 
-      [AggregateResult.new(results + ignored_results), source_map]
+        jobs, ignored_results, source_map, extras = JobPlan.collect_jobs(config, operator_classes)
+        jobs, ignored_results, extras[:unscoped_mutants] =
+          JobPlan.scope_since(jobs, ignored_results, source_map, config, extras: extras)
+
+        # Nothing to mutate: return before the smoke check, which runs the whole
+        # --test set to calibrate a timeout no mutant would use (#76).
+        next [AggregateResult.new(ignored_results), source_map, extras] if jobs.empty?
+
+        # Calibrate the per-mutant timeout from the clean run (a real suite far
+        # outlasts the 10s in-process fork budget), and abort if it is not green.
+        # 3x the clean run, floor 30s, ceiling 300s: a heuristic. The floor covers
+        # a fast suite; the ceiling bounds a hung mutant (infinite loop) so a
+        # handful cannot stall a serial run for ~45min on a slow suite.
+        # #535: the usable `load_path` directories reach the command in RUBYLIB.
+        extra_load_dirs, = ExternalBackend.split_load_dirs(config)
+        smoke_elapsed, check_summary, random_order, clean_summaries = ExternalBackend.smoke_check!(
+          config.test_command, abs_tests,
+          extra_load_dirs: extra_load_dirs,
+          load_note: DaemonClient.load_env_note(who: "--test-command", to: "the command")
+        )
+        # #495: each command boots the app itself, and nothing captures coverage.
+        timing = { boot_seconds: nil, coverage_seconds: nil, clean_check_seconds: smoke_elapsed, mutants_seconds: nil }
+        timeout = [[smoke_elapsed * 3, 30].max, 300].min.ceil
+        # #292: the summary check needs a summary line to look for. Without one
+        # on the clean run, keep the exit-code rule and say what that costs.
+        unless check_summary
+          warn "[mutineer] the clean run of --test-command printed no Minitest or RSpec summary line " \
+               "(such as \"3 runs, 3 assertions, 0 failures, 0 errors\" or \"3 examples, 0 failures\"), " \
+               "so the crash check is off: an exit 1 counts as a kill even when the suite crashed " \
+               "before its tests ran. Use the default Minitest or RSpec progress output to turn it on."
+        end
+        # #338: each mutant run picks its own order, so an order-dependent
+        # suite can fail a mutant run for a reason the mutant did not cause.
+        if random_order
+          runner, seed = random_order
+          fix = if runner == :minitest
+                  "set SEED=#{seed} before the mutineer command (SEED=#{seed} mutineer run ...), " \
+                    "not inside --test-command"
+                else
+                  # SPEC_OPTS is read after the command line, so it would undo the fix.
+                  "add --order defined to the rspec command in --test-command and keep " \
+                    "--order rand out of SPEC_OPTS"
+                end
+          warn "[mutineer] the clean run of --test-command printed a #{runner == :minitest ? 'Minitest' : 'RSpec'} " \
+               "seed (#{seed}) and Mutineer found no fixed seed in effect, so each mutant run may use a new test " \
+               "order and an order-dependent suite can give a false kill. To fix the order, #{fix}."
+        end
+
+        results = []
+        progress = Progress.new(jobs.size)
+        mutants_started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        begin
+          jobs.each do |subject, mutation, id|
+            r = run_external(subject, mutation, config.test_command, abs_tests,
+                             timeout: timeout, verbose: config.verbose, check_summary: check_summary,
+                             clean_summaries: clean_summaries, extra_load_dirs: extra_load_dirs)
+            results << r.with(subject: subject, mutation: mutation, id: id)
+            progress.tick
+            break if config.fail_fast && r.survived? # stop at the first survivor
+          end
+          # Before the cleanup below, so recovery time is not mutant time.
+          timing[:mutants_seconds] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - mutants_started
+        ensure
+          FileSwap.restore_orphans(dirs)
+        end
+        extras[:timing] = timing
+
+        [AggregateResult.new(results + ignored_results), source_map, extras]
+      end
     end
 
     # Runs one mutant through the external backend: apply the whole-file mutation
     # on disk, run the command, restore. An invalid (non-reparsing) mutant would
-    # fail to load and score a false `killed`, so skip it tool-side (Prism, already
-    # cheap) and never write the file, preserving the `skipped` verdict the
+    # fail to load (scored `error`, or a false `killed` without the summary
+    # check), so skip it tool-side (Prism, already cheap) and never write the file, preserving the `skipped` verdict the
     # in-process path gives at the pre-fork check.
     #
+    # @param check_summary [Boolean, :line] passed to {ExternalBackend.run}.
+    # @param clean_summaries [Integer] passed to {ExternalBackend.run}.
+    # @param extra_load_dirs [Array<String>] passed to {ExternalBackend.run}.
     # @return [Mutineer::Result] verdict for this mutant.
-    def self.run_external(subject, mutation, command, abs_tests, timeout:, verbose:)
-      source  = File.read(subject.file)
+    def self.run_external(subject, mutation, command, abs_tests, timeout:, verbose:, check_summary:, clean_summaries: 0,
+                          extra_load_dirs: [])
+      source  = Parser.read(subject.file)
       mutated = mutation.apply(source)
-      return Result.skipped if Parser.parse_string(mutated).errors.any?
+      return Result.skipped if Parser.invalid?(mutated)
 
-      FileSwap.with(subject.file, mutated) do
-        ExternalBackend.run(command, abs_tests, timeout: timeout, verbose: verbose)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      result = FileSwap.with(subject.file, mutated) do
+        ExternalBackend.run(command, abs_tests, timeout: timeout, verbose: verbose, check_summary: check_summary,
+                            clean_summaries: clean_summaries, extra_load_dirs: extra_load_dirs)
       end
+      result.with(seconds: Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
     end
 
-    # Coverage-based test selection, shared by the in-process ({run}) and daemon
-    # paths so both narrow identically (score parity). Returns
-    # `[:run, abs_test_paths]` when some test covers the mutant's line, or
-    # `[:verdict, Result]` (no_coverage / uncapturable) when none do.
+    # Loads the class or module of every subject in the booted parent, before
+    # the boot coverage is read. Under redefine a child resolves the owner by
+    # name ({Isolation.nesting_keywords}), so a lazily loaded class (Zeitwerk,
+    # `autoload`) would run its class body there, with the original method,
+    # and that run would count as no load at all. Loading it here makes its
+    # class-body calls load lines, the same as an eager load. A constant that
+    # fails to load stays lazy.
     #
-    # An empty selection is `:uncapturable` (not `:no_coverage`) when the
-    # mutant's enclosing method body got coverage from no *successful* capture but
-    # a sibling test failed to capture: the coverage was lost, not absent. Both are
-    # excluded from the score denominator, so this distinction is reporting-only
-    # and never changes the daemon-vs-in-process score.
+    # It then loads a source file that the boot file left unloaded
+    # ({Isolation.ensure_source_loaded}), so the file-level calls of that file
+    # are load lines too, and a test's own `require` of it does nothing (#742).
+    # A file that raises while it loads stays unloaded here, and the mutant's
+    # child raises the same error, also when the file defined the method
+    # before it raised. The sources that raised in an earlier run in the same
+    # process are loaded again first ({retry_failed_loads}). The name stays from #596: it now loads whole source
+    # files too, not only the owners.
     #
-    # @param source_file [String] the mutated source file path.
-    # @param mutation [Mutineer::Mutation] the mutation (for its line offset).
-    # @param subject [Mutineer::Subject, nil] the subject (for its method body range).
-    # @param source [String] the original source text.
-    # @param coverage_map [Mutineer::CoverageMap] the built/loaded coverage map.
-    # @return [Array(Symbol, Object)] `[:run, Array<String>]` or `[:verdict, Result]`.
-    def self.coverage_selection(source_file, mutation, subject, source, coverage_map)
-      line   = source.byteslice(0, mutation.start_offset).count("\n") + 1
-      chosen = coverage_map.tests_for(source_file, line)
-      if chosen.empty?
-        # Method BODY range, not the whole def: the def/end lines are "covered" at
-        # class-load even when the body never runs (body_loc is the statements' span).
-        loc   = subject&.body_loc
-        range = loc ? (loc.start_line..loc.end_line) : (line..line)
-        return [:verdict, coverage_map.method_uncapturable?(source_file, range) ? Result.uncapturable : Result.no_coverage]
-      end
+    # @param config [Mutineer::Config] run configuration.
+    # @return [void]
+    def self.preload_owners(config)
+      retry_failed_loads(config)
+      Project.discover(config.sources).each do |subject|
+        next if subject.owner_unknown
 
-      [:run, chosen.map { |t| File.expand_path(t, coverage_map.project_root) }]
-    end
-
-    # Scan a source once into { line_number => :all | Set[operator_syms] } from
-    # inline `# mutineer:disable-line [ops]` markers (RuboCop semantics: the marker
-    # sits on the same physical line as the code it silences). A bare marker
-    # disables every operator on that line; `disable-line a, b` only the listed
-    # operators. Block-form disable/enable ranges are intentionally not supported.
-    def self.suppress_map(source)
-      map = {}
-      source.each_line.with_index(1) do |text, line|
-        next unless (m = text.match(/#\s*mutineer:disable-line(?:\s+([\w,\s]+))?/))
-
-        ops = m[1]
-        map[line] = ops ? ops.split(",").map { |o| o.strip.to_sym }.reject(&:empty?).to_set : :all
-      end
-      map
-    end
-
-    # True when this mutant is suppressed: its line bears a disable-line marker
-    # (bare, or scoped to its operator), OR its stable id is in the config ignore
-    # list. Checked at job-build time so a suppressed mutant is never forked.
-    def self.suppressed?(operator, line, id, disabled, ignore_set)
-      return true if ignore_set.include?(id)
-
-      case (entry = disabled[line])
-      when :all then true
-      when Set  then entry.include?(operator)
-      else false
-      end
-    end
-
-    # --since: keep only jobs whose mutation lands on a line changed since the git
-    # ref. Composes with coverage selection (it only narrows the job list; each
-    # surviving mutant still goes through Runner.run's coverage check). A file with
-    # no changed lines (absent from the diff) contributes no jobs. Line is computed
-    # exactly as Runner.run does, from the already-read source in source_map.
-    def self.filter_since(jobs, source_map, config)
-      changed = ChangedLines.for(ref: config.since, files: config.sources,
-                                 project_root: config.project_root)
-      jobs.select do |subject, mutation|
-        source = source_map[subject.file]
-        line = source.byteslice(0, mutation.start_offset).count("\n") + 1
-        abs = File.expand_path(subject.file, config.project_root)
-        changed.fetch(abs, []).include?(line)
-      end
-    end
-
-    # For each test file, the directory to add to $LOAD_PATH so its
-    # `require "test_helper"` (or spec_helper) resolves: the nearest ancestor
-    # holding that helper, plus the file's own dir as a fallback.
-    def self.test_load_roots(test_files)
-      test_files.flat_map do |f|
-        dir = File.dirname(f)
-        root = nil
-        loop do
-          if File.exist?(File.join(dir, "test_helper.rb")) || File.exist?(File.join(dir, "spec_helper.rb"))
-            root = dir
-            break
-          end
-          parent = File.dirname(dir)
-          break if parent == dir
-
-          dir = parent
+        preload_owner(subject)
+        begin
+          Isolation.ensure_source_loaded(subject)
+        rescue StandardError, ScriptError
+          nil
         end
-        [root, File.dirname(f)].compact
-      end.uniq
+      end
     end
+
+    # Loads again each source of this run whose load raised in an earlier run
+    # in this process, so an old error is not replayed for a file that loads
+    # now, and a file that still raises keeps its error. That file's methods
+    # can be defined from the first try, so the error cannot just be dropped.
+    # A recorded file that is not a source of this run keeps its error.
+    #
+    # @param config [Mutineer::Config] run configuration.
+    # @return [void]
+    def self.retry_failed_loads(config)
+      sources = config.sources.map { |f| ConcernBlocks.real_path(f) }
+      Isolation::FAILED_SOURCE_LOADS.keys.each do |path|
+        next unless sources.include?(path)
+
+        Isolation::FAILED_SOURCE_LOADS.delete(path)
+        Isolation.require_source(path)
+      rescue StandardError, ScriptError
+        nil
+      end
+    end
+    private_class_method :retry_failed_loads
+
+    # Loads the class or module of one subject, as the child resolves it. An
+    # owner that fails to load stays lazy.
+    #
+    # @param subject [Mutineer::Subject] a method in the sources.
+    # @return [void]
+    def self.preload_owner(subject)
+      Isolation.nesting_keywords(subject.lexical_namespace)
+      # The owner itself: a Class.new block owner has no lexical namespace.
+      Object.const_get(subject.namespace.join("::")) unless subject.namespace.empty?
+    rescue StandardError, ScriptError
+      nil
+    end
+    private_class_method :preload_owner
 
     # When --rails is on and RAILS_ENV is unset, default it to "test" (and say so)
     # before the app boots. Otherwise it boots development and nothing is measured.
@@ -344,70 +579,144 @@ module Mutineer
       warn "[mutineer] RAILS_ENV was unset; defaulting to 'test' for --rails."
     end
 
-    # The unique absolute directories holding the sources. Sweep target for both
-    # orphan mechanisms (in-process mutant tempfiles and external backup files),
-    # and shipped to the daemon via {DaemonBackend.boot_config} so it can sweep too.
-    # Shared so the path-expansion rule cannot drift between the paths.
-    #
-    # @param config [Mutineer::Config] run configuration.
-    # @return [Array<String>] unique absolute source directories.
-    def self.source_dirs(config)
-      config.sources.map { |f| File.dirname(File.expand_path(f, config.project_root)) }.uniq
-    end
-
-    # Removes stale mutant tempfiles from the given directories. The daemon writes a
-    # differently-named temp, so {DaemonBackend} passes its glob when it has to sweep
-    # tool-side (nothing boots on an empty run, so the daemon's own sweep never runs).
-    #
-    # @param dirs [Array<String>] directories to sweep.
-    # @param glob [String] filename pattern to remove.
-    # @return [void]
-    def self.sweep_orphans(dirs, glob = "mutineer_mutant*.rb")
-      dirs.each do |dir|
-        Dir.glob(File.join(dir, glob)).each do |f|
-          File.unlink(f) rescue nil # rubocop:disable Style/RescueModifier
-        end
-      end
-    end
-
     # Runs a single mutation through isolation.
     #
     # @param mutation [Mutineer::Mutation] mutation to run.
     # @param source_file [String] source file path.
     # @param coverage_map [Mutineer::CoverageMap, nil] coverage map.
-    # @param subject [Mutineer::Subject, nil] subject for surgical strategy.
+    # @param subject [Mutineer::Subject, nil] subject for surgical strategy;
+    #   redefine also loads each of its enclosing subjects.
     # @param strategy [String] mutation strategy.
     # @param timeout [Integer] child timeout in seconds.
     # @param rails [Boolean] whether Rails reconnect handling is enabled.
     # @param framework [String] test framework name.
+    # @param matrix [Boolean] a `--matrix` run: run every covering test and
+    #   attach the {Kills} row, with project-relative test files.
     # @return [Mutineer::Result] mutant result.
     def self.run(mutation, source_file:, coverage_map: nil, subject: nil, strategy: "reload",
-                 timeout: Isolation::DEFAULT_TIMEOUT, rails: false, framework: "minitest")
-      source  = File.read(source_file)
+                 timeout: Isolation::DEFAULT_TIMEOUT, rails: false, framework: "minitest", matrix: false)
+      source  = Parser.read(source_file)
       mutated = mutation.apply(source)
 
       # Validity rule: a mutant that does not re-parse is skipped before forking.
-      return Result.skipped if Parser.parse_string(mutated).errors.any?
+      return Result.skipped if Parser.invalid?(mutated)
 
       # Coverage selection (both standalone and boot mode): a mutation on a line
       # no test exercises is :no_coverage (no fork); otherwise exactly the
       # covering test files run in the child. Shared with the daemon path so both
       # narrow identically (score parity).
-      kind, payload = coverage_selection(source_file, mutation, subject, source, coverage_map)
+      kind, payload = JobPlan.coverage_selection(source_file, mutation, subject, source, coverage_map)
       return payload if kind == :verdict
+      # A :maybe mutant that cannot be placed stays no_coverage, as before #254.
+      return kind == :maybe ? Result.no_coverage : Result.unplaceable if subject&.unplaceable?(strategy)
 
       abs_tests = payload
-
-      Isolation.run(timeout: timeout) do
-        # Forking inherits the parent's live DB connection; sharing one socket
-        # across processes corrupts it. Drop it so AR reconnects per child.
-        reconnect_active_record if rails
-        if strategy == "redefine"
-          Isolation.apply_surgical(mutation, subject, source)
-        else
-          Isolation.apply_whole_file(mutated, source_file)
+      # A :maybe mutant records whether the mutated expression ran (#345). So
+      # does a mutant in a block whose call ran at load (#493).
+      candidate = JobPlan.stored_block_candidate?(kind, source_file, mutation, subject, source, coverage_map)
+      sentinel = kind == :maybe || candidate ? ReachProbe.sentinel : nil
+      reach_key = sentinel && ReachProbe.reach_key
+      begin
+        # The reload text is built once, before the fork, so the parent checks
+        # the text that the child loads. It is the same text the daemon loads: a
+        # hook-block def placed (#297), a live superclass kept (#492, #512, #503). Under
+        # redefine the child builds the def text itself
+        # ({Isolation.apply_surgical}), from the same values.
+        unless strategy == "redefine"
+          placement = JobPlan.placement_record(subject, coverage_map&.cache_dir)
+          reload_code, hook_def = JobPlan.reload_code(mutated, mutation, subject, source, reach_path: sentinel&.path,
+                                                                                          reach_key: reach_key,
+                                                                                          placement_path: placement)
         end
-        TestRunners.for(framework).run(abs_tests)
+        # No conclusive probe in that text means no evidence, so the verdict
+        # stays. A candidate is never a hook-block def.
+        probed = candidate && ReachProbe.conclusive?(
+          reload_code || Isolation.mutated_def(mutation, subject, source, reach_path: sentinel.path,
+                                                                          reach_key: reach_key), reach_key
+        )
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        result = Isolation.run(timeout: timeout, channel: matrix) do |channel|
+          # Forking inherits the parent's live DB connection; sharing one socket
+          # across processes corrupts it. Drop it so AR reconnects per child.
+          reconnect_active_record if rails
+          if strategy == "redefine"
+            # Load each enclosing def too: its body holds the original nested def,
+            # which a call to it would define again over the mutant (#290).
+            Isolation.apply_surgical(mutation, subject, source, reach_path: sentinel&.path, reach_key: reach_key)
+            s = subject
+            while (s = s.enclosing_subject)
+              Isolation.apply_surgical(mutation, s, source, reach_path: sentinel&.path, reach_key: reach_key)
+            end
+          else
+            Isolation.apply_whole_file(reload_code, source_file, hook_def: hook_def)
+          end
+          # A reload can run the expression while the file loads. That is not
+          # a test reaching it (#345).
+          ReachProbe.forget_load(sentinel.path, reach_key) if sentinel
+          if channel
+            # --matrix: every covering test runs, and each outcome goes to the parent.
+            TestRunners.for(framework).run(abs_tests, record_to: channel)
+          else
+            # One failing test already kills the mutant, so the child stops there.
+            TestRunners.for(framework).run(abs_tests, stop_at_first_failure: true)
+          end
+        end
+        seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        result = relative_kills(result, coverage_map.project_root)
+        result = JobPlan.load_verdict(result, source_file, mutation, subject, source, coverage_map)
+        reached = ReachProbe.reached?(sentinel)
+        result = JobPlan.selection_verdict(kind, result, reached: reached)
+        result = JobPlan.stored_block_verdict(result, candidate: candidate, probed: probed, reached: reached)
+        # Last: a mutant whose def the load skipped has no verdict (#712).
+        result = JobPlan.placement_verdict(kind, result, subject, placement) unless strategy == "redefine"
+        result.with(seconds: seconds)
+      ensure
+        ReachProbe.close_sentinel(sentinel)
+        FileUtils.rm_f(placement) if placement
+      end
+    end
+
+    # Rewrites the test files of a result's {Kills} row relative to the project
+    # root, the form the coverage map and the report use. A result without a
+    # row comes back unchanged.
+    #
+    # @api private
+    # @param result [Mutineer::Result] a mutant result.
+    # @param root [String] project root.
+    # @return [Mutineer::Result]
+    def self.relative_kills(result, root)
+      return result unless (kills = result.kills)
+
+      paths = {}
+      rel = lambda do |tests|
+        tests.map { |file, name, id| [(paths[file] ||= ProjectPath.relative(file, root)), name, id] }.uniq.sort
+      end
+      result.with(kills: kills.with(killed_by: rel.call(kills.killed_by), ran: rel.call(kills.ran)))
+    end
+
+    # Makes every {Kills} row refer to one shared, frozen array per test. Each
+    # row arrives with its own copy of every test it ran, and a large matrix
+    # (thousands of mutants times hundreds of tests) would otherwise hold that
+    # many copies. Results without a row come back unchanged.
+    #
+    # A test is its file and its id. The name is display data and can differ
+    # between mutants (an RSpec example worded from its matcher reads
+    # differently under each mutant), so every row gets the name the first
+    # mutant reported, and one example stays one test.
+    #
+    # @api private
+    # @param results [Array<Mutineer::Result>] mutant results.
+    # @return [Array<Mutineer::Result>]
+    def self.share_tests(results)
+      shared = {}
+      share = lambda do |tests|
+        tests.map { |file, name, id| shared[[file, id]] ||= [file, name, id].map { |s| -s }.freeze }.uniq.sort.freeze
+      end
+      results.map do |r|
+        next r unless (kills = r.kills)
+
+        r.with(kills: kills.with(killed_by: share.call(kills.killed_by), ran: share.call(kills.ran)))
       end
     end
 
@@ -429,6 +738,161 @@ module Mutineer
       nil
     end
     private_class_method :reconnect_active_record
+
+    # The callback growth rows of a run (#479), or nil when the run had to
+    # check them and could not create its log (#505). A run that does not
+    # reload checks nothing and grows nothing, so it gets an empty list.
+    #
+    # @api private
+    # @param growth_log [String, nil] the log file, or nil when there is none.
+    # @param checks_growth [Boolean] the run reloads (`reload` or `--daemon`).
+    # @param project_root [String] the run's project root.
+    # @return [Array<Array(String, String)>, nil] each class name and its file.
+    def self.callback_growth(growth_log, checks_growth, project_root)
+      return nil if checks_growth && growth_log.nil?
+
+      JobPlan.callback_growth_rows(growth_log, project_root)
+    end
+    private_class_method :callback_growth
+
+    # The absolute path of a project file `require` can load: as given, or
+    # with `.rb` or the native-extension suffix.
+    #
+    # @api private
+    # @param root [String] the project root.
+    # @param path [String] the path as the user gave it.
+    # @raise [Errno::ENOENT] when the requested file does not exist.
+    # @raise [ArgumentError] when Ruby cannot expand the path.
+    # @return [String]
+    def self.project_file!(root, path)
+      file = File.expand_path(path, root)
+      suffixes = ["", ".rb", ".#{RbConfig::CONFIG.fetch('DLEXT')}"]
+      raise Errno::ENOENT, path unless suffixes.any? { |suffix| File.file?("#{file}#{suffix}") }
+
+      file
+    end
+    private_class_method :project_file!
+
+    # Checks that the boot file and every --require file exist, so a missing
+    # one stays a usage error (exit 2) on paths that skip the later require.
+    #
+    # @api private
+    # @param config [Config]
+    # @raise [Errno::ENOENT] when a file does not exist.
+    # @return [void]
+    def self.check_boot_files!(config)
+      [config.boot, *config.require_paths].compact.each { |f| project_file!(config.project_root, f) }
+    end
+    private_class_method :check_boot_files!
+
+    # Installs the RSpec seed watcher in this process when the run uses
+    # RSpec. Boot and `--require` files then load with the watcher on, and
+    # forks inherit the record of a seed they set. A project without rspec
+    # is left for the child to report, as before.
+    #
+    # @api private
+    # @param config [Mutineer::Config]
+    # @return [void]
+    def self.prepare_rspec_seed!(config)
+      return unless config.framework == "rspec"
+
+      require "rspec/core"
+      ::RSpec::Core::Runner.disable_autorun!
+      TestRunners::RSpecSeed.install!
+    rescue LoadError
+      nil
+    end
+    private_class_method :prepare_rspec_seed!
+
+    # Turns Minitest's autorun off in this process for a Minitest run, so a
+    # boot file, a source or a `require:` file that requires
+    # `minitest/autorun` adds no test run at exit, which would print a
+    # Minitest summary after the report (#599). Each test run starts through
+    # {MinitestIntegration.run}, never through autorun. It acts only when
+    # Minitest is already active (as under `bundle exec`): a load here would
+    # otherwise pick the newest installed Minitest, and a project file that
+    # runs `bundler/setup` later would then fail on the locked version.
+    # {restore_minitest_autorun!} puts the method back when the run ends.
+    #
+    # @api private
+    # @param config [Mutineer::Config]
+    # @return [Method, nil] the original `Minitest.autorun`, or nil when the guard did not act.
+    def self.prepare_minitest_autorun!(config)
+      return unless config.framework == "minitest" && Gem.loaded_specs.key?("minitest")
+
+      require "minitest"
+      original = Minitest.method(:autorun)
+      # define_singleton_method, not `def Minitest.autorun`: YARD would document a `def` here as Mutineer::Runner::Minitest.autorun.
+      Minitest.define_singleton_method(:autorun) { nil }
+      original
+    end
+    private_class_method :prepare_minitest_autorun!
+
+    # Puts back the `Minitest.autorun` that {prepare_minitest_autorun!}
+    # replaced, so a later call to `Minitest.autorun` in the caller's
+    # process installs its test run at exit again. A later
+    # `require "minitest/autorun"` does nothing when a project file already
+    # required it during the run.
+    #
+    # @api private
+    # @param original [Method, nil] the value {prepare_minitest_autorun!} returned.
+    # @return [void]
+    def self.restore_minitest_autorun!(original)
+      Minitest.define_singleton_method(:autorun, original) if original
+      nil
+    end
+    private_class_method :restore_minitest_autorun!
+
+    # Extra line when a source raises NameError and the run has no boot file.
+    # `require:` files load after the sources, so they cannot define names the
+    # source needs while it loads (#376, #217).
+    SOURCE_NEEDS_BOOT_HINT = "a source that needs other files loaded first takes them from " \
+                             "`boot:` (or `--boot`), which loads before the sources; " \
+                             "`require:` files load after them"
+    private_constant :SOURCE_NEEDS_BOOT_HINT
+
+    # Require one project file in the tool process. A failure becomes a
+    # {ProjectLoadError} whose message, and each cause in its list, is
+    # redacted. The original backtrace is kept; the cause is not, because
+    # Ruby would print its raw message.
+    #
+    # @api private
+    # @param root [String] the project root.
+    # @param path [String] the path as the user gave it.
+    # @param on_name_error [String, nil] {ProjectLoadError#hint} when the file
+    #   raises NameError. Sources pass {SOURCE_NEEDS_BOOT_HINT}. The boot
+    #   file and `require:` files pass nil: those errors are not this case.
+    # @raise [Errno::ENOENT] when the requested file does not exist.
+    # @raise [ProjectLoadError] when the file raises while it loads.
+    # @return [void]
+    def self.require_project_file(root, path, on_name_error: nil)
+      # Outside the rescue: a path Ruby cannot expand (`~nosuchuser/boot.rb`)
+      # stays a usage error (exit 2), not a load failure.
+      file = project_file!(root, path)
+
+      begin
+        require file
+      rescue StandardError, ScriptError => e
+        # Every part is redacted on its own, so the message build cannot raise
+        # on mixed encodings and leave the raw error as the new one's cause.
+        causes = []
+        cause = e.cause
+        while cause
+          causes << Redaction.describe(cause)
+          cause = cause.cause
+        end
+        # The exception that escaped, not an exception it wrapped. A
+        # RuntimeError whose cause is a NameError is a different failure.
+        hint = on_name_error if e.is_a?(NameError)
+        error = ProjectLoadError.new(
+          "cannot load #{Redaction.text(path)}: #{Redaction.describe(e)}",
+          causes: causes, hint: hint
+        )
+        error.set_backtrace(e.backtrace)
+        raise error, cause: nil
+      end
+    end
+    private_class_method :require_project_file
 
     # Pure, injectable predicate: true when a transactional-fixture transaction is
     # already open on the connection. Keys off open_transactions so it is correct

@@ -28,6 +28,17 @@ class MutationTest < Minitest::Test
     refute m.valid?(source)
   end
 
+  # #392: a line Prism 2 reports makes the mutant invalid only when the running
+  # Ruby rejects it too (4.1 does); an edit Ruby cannot load always does.
+  def test_valid_follows_the_running_ruby_for_a_line_prism_reports
+    source = "def a\n  T += 1\nend\nc = a + b\n"
+    plus = source.rindex("+")
+    keep = Mutineer::Mutation.new(start_offset: plus, end_offset: plus + 1, replacement: "-", operator: :arithmetic)
+    broken = Mutineer::Mutation.new(start_offset: plus, end_offset: plus + 1, replacement: "(", operator: :arithmetic)
+    assert_equal RUBY_LOADS_CONSTANT_OP_WRITE, keep.valid?(source)
+    refute broken.valid?(source)
+  end
+
   # C1: Prism offsets are BYTE offsets. A multibyte char before the mutation
   # point shifts char index off byte offset; byte-correct apply must still splice
   # the right token. With char slicing this corrupts the output.

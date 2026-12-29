@@ -3,12 +3,16 @@
 require_relative "test_helper"
 require "open3"
 require "rbconfig"
+require "tmpdir"
+require "fileutils"
+require "minitest/mock"
 require "mutineer/config"
+require "mutineer/cli"
 
 # #26/#27 Phase 2 (U8): the --daemon opt-in flag + its usage guards. Drives the real
 # binary so flag parsing + validation exit codes are exercised end to end; the two
 # usage errors fire during validation, before any daemon boots, so this stays in the
-# zero-dep suite (no fixture app bundle needed).
+# Rails-free suite (no fixture app bundle needed).
 class CliDaemonTest < Minitest::Test
   ROOT = File.expand_path("..", __dir__)
   BIN  = File.join(ROOT, "bin", "mutineer")
@@ -43,31 +47,20 @@ class CliDaemonTest < Minitest::Test
     refute_equal 0, status.exitstatus
   end
 
-  def test_daemon_with_rspec_is_a_usage_error
+  def test_daemon_with_rspec_passes_daemon_validation
     _, err, status = mutineer("run", "x.rb", "--test", "t_spec.rb", "--daemon", "--rails",
                               "--framework", "rspec")
     assert_equal 2, status.exitstatus
-    assert_includes err, "supports only --framework minitest"
+    assert_includes err, "mutineer: no such file: x.rb", "the run stops at the path check, after the daemon checks"
   end
 
-  # Framework re-detect after autopair: auto-inferred *_spec.rb tests must not
-  # bypass the daemon RSpec guard when the user never passed --framework.
-  def test_daemon_rejects_auto_detected_rspec_after_autopair
-    require "fileutils"
-    Dir.mktmpdir("mutineer-rspec-auto") do |dir|
-      FileUtils.mkdir_p(File.join(dir, "lib"))
-      FileUtils.mkdir_p(File.join(dir, "spec"))
-      File.write(File.join(dir, "lib", "widget.rb"), "class Widget; def x; 1; end; end\n")
-      File.write(File.join(dir, "spec", "widget_spec.rb"),
-                 "RSpec.describe(Widget) { it('x') { expect(1).to eq(1) } }\n")
-      _, err, status = Open3.capture3(
-        RbConfig.ruby, "-I#{File.join(ROOT, 'lib')}", BIN,
-        "run", "lib/widget.rb", "--daemon", "--boot", "lib/widget.rb",
-        chdir: dir
-      )
-      assert_equal 2, status.exitstatus, err
-      assert_includes err, "supports only --framework minitest"
-    end
+  # PR #183 review: the daemon never reads the in-process time limits, so a
+  # value the user set says it is ignored instead of doing nothing silently.
+  def test_daemon_warns_that_timeout_flags_have_no_effect
+    _, err, = mutineer("run", "x.rb", "--test", "t.rb", "--daemon", "--rails", "--timeout", "30",
+                       "--capture-timeout", "300")
+    assert_includes err, "--timeout has no effect with --daemon (it applies to in-process runs only); ignoring it."
+    refute_includes err, "--capture-timeout has no effect", "the daemon's coverage capture reads it"
   end
 
   def test_daemon_forces_reload_when_redefine_requested
@@ -82,8 +75,26 @@ class CliDaemonTest < Minitest::Test
   # --daemon is settable in .mutineer.yml (KNOWN_KEYS) with boolean coercion.
   def test_daemon_is_a_known_config_key_with_boolean_coercion
     assert_includes Mutineer::KNOWN_KEYS, "daemon"
-    assert_equal true,  Mutineer::Config.coerce("daemon", true, "f")
-    assert_equal true,  Mutineer::Config.coerce("daemon", "true", "f")
-    assert_equal false, Mutineer::Config.coerce("daemon", false, "f")
+    assert_equal true,  Mutineer::Config.parse(:daemon, true, file: "f")
+    assert_equal true,  Mutineer::Config.parse(:daemon, "true", file: "f")
+    assert_equal false, Mutineer::Config.parse(:daemon, false, file: "f")
+  end
+
+  # `shared_databases` naming the primary database is found only after the app
+  # boots. The daemon backend raises ConfigError then, and the CLI must report
+  # it as a usage error (exit 2), not a backtrace.
+  def test_a_config_error_during_the_run_is_a_usage_error
+    config = Mutineer::Config.new(sources: ["x.rb"], tests: [], project_root: Dir.tmpdir, framework: "minitest")
+    status = nil
+    _out, err = capture_io do
+      Mutineer::CLI.stub(:validate!, nil) do
+        Mutineer::CLI.stub(:execute, ->(_) { raise Mutineer::ConfigError, "shared_databases lists primary" }) do
+          status = assert_raises(SystemExit) { Mutineer::CLI.run(config) }
+        end
+      end
+    end
+
+    assert_equal 2, status.status
+    assert_includes err, "mutineer: shared_databases lists primary"
   end
 end

@@ -1,0 +1,5 @@
+# Cubic / GitHub: skip lockfile noise in AI review
+# (hand-written Markdown under docs/ stays reviewable)
+doc/** linguist-generated=true
+**/.yardoc/** linguist-generated=true
+Gemfile.lock linguist-generated=true

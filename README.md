@@ -1,286 +1,311 @@
 # Mutineer
 
 [![Gem Version](https://img.shields.io/gem/v/mutineer?logo=rubygems&color=e23b3b)](https://rubygems.org/gems/mutineer)
+[![CI](https://github.com/davidteren/mutineer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/davidteren/mutineer/actions/workflows/ci.yml)
+[![mutation score at least 85%](https://img.shields.io/badge/mutation%20score-at%20least%2085%25-67286a)](https://github.com/davidteren/mutineer/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-Mutineer%20Ruby-2da44e?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/mutineer-ruby)
 [![Socket](https://img.shields.io/badge/Socket-security%20report-0a66c2?logo=socket&logoColor=white)](https://socket.dev/rubygems/package/mutineer)
 
-A clean-room mutation-testing tool for Ruby. Mutineer mutates your source one
-change at a time, runs your test suite (Minitest or RSpec) against each mutant, and reports the
-ones your tests failed to catch — the gaps where your suite isn't actually
-testing anything.
+**Find bugs your tests would miss.** Mutineer changes your Ruby code and runs your Minitest or RSpec tests.
+Changes that still pass reveal possible test gaps. This is **mutation testing**.
 
-- **Prism + stdlib only** — zero runtime dependencies (Ruby ≥ 3.4).
-- **One mutation per mutant**, validity-checked by re-parsing.
-- **Fork-isolated**, parallel execution (Linux + macOS).
-- **Coverage-guided** — each mutant runs only the test files that cover its line.
+**Features**
 
-📖 **[mutineer.github.io →](https://davidteren.github.io/mutineer/)** — overview, operators, and usage.
+- **Minitest and RSpec.** Detected from test filenames; override with `--framework`.
+- **Rails support.** `--rails` boots once. With `--daemon`, each worker gets its own SQLite file, PostgreSQL, or MySQL 8 test database (RSpec: PostgreSQL only).
+- **Focused tests.** Runs tests that reach each changed line, likely and fast tests first. Stops at the first failure by default.
+- **PR checks.** `--since origin/main` checks changed lines; `--baseline` gates new survivors, and score drops on full runs. When tests change, run a full scan (`--no-since`).
+- **CI and agents.** GitHub Action, versioned JSON, stable mutant ids, clear exit codes, and one runtime gem dependency (`prism`).
 
-## Install
+📖 **[davidteren.github.io/mutineer →](https://davidteren.github.io/mutineer/)**: overview, operators, and usage.
+
+## Quick start
+
+Plain Ruby:
 
 ```sh
 gem install mutineer
+mutineer run lib/discount.rb --test test/discount_test.rb
 ```
 
-Or in a Gemfile:
-
-```ruby
-gem "mutineer", group: :test
-```
-
-## Usage
-
-```sh
-mutineer run <source...> --test <test...> [options]
-```
-
-Mutate `lib/calculator.rb`, checking it against its test, and fail CI if the
-mutation score drops below 90%:
-
-```sh
-mutineer run lib/calculator.rb --test test/calculator_test.rb --threshold 90
-```
-
-### Options
-
-| Flag | Meaning |
-|------|---------|
-| `--test FILE` | Test file covering the sources (repeatable) |
-| `--operators LIST` | Comma-separated operator names (default: the Tier-1 set) |
-| `--threshold FLOAT` | Exit 1 when the score is below FLOAT, or when nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted (default: 0 = off) |
-| `--only NAME` | Restrict to one fully-qualified subject, e.g. `Calculator#add` |
-| `--framework NAME` | `minitest` (default) or `rspec`; auto-detected as rspec when most `--test` files end in `_spec.rb` |
-| `--since REF` | Only mutate lines changed since git `REF` (e.g. `origin/main`) — ideal for PR CI |
-| `--baseline FILE` | Compare against a prior `--format json` run; exit 1 on new survivors / score drop (see [CI](#ci-gating)) |
-| `--baseline-epsilon FLOAT` | Score-drop tolerance for `--baseline` (default: 0) |
-| `--jobs N` | Parallel worker count (default: processor count; `1` under `--rails`) |
-| `--verbose` | Surface the real error when a fork capture fails (alias `--debug`) |
-| `--strategy NAME` | Mutation application: `reload` whole-file (default) or `redefine` surgical (`7a`/`7b` accepted as deprecated aliases) |
-| `--test-command CMD` | Run the suite as a subprocess in the app's own runtime (for apps on Ruby < 3.4); `CMD` must contain `%{files}`. See [Apps on Ruby < 3.4](#apps-on-ruby--34) |
-| `--daemon` | Boot the app once in a persistent daemon and fork per mutant, with per-worker DB isolation so `--jobs N` is safe under Rails (needs `--rails`/`--boot`; not with `--test-command`). See [the daemon backend](#faster-parallel-safe-rails-the---daemon-backend) |
-| `--format human\|json\|html` | Report format (default: human; `html` is a self-contained file) |
-| `--output FILE` | Write the report to FILE instead of stdout |
-| `--dry-run` | List candidate mutations without executing (honors suppression) |
-| `--fail-fast` | Stop at the first surviving mutant |
-| `--list-operators` | List available operators (default vs optional) and exit |
-| `--version`, `--help` | Print version / usage and exit |
-
-### Exit codes
-
-| Code | Meaning |
-|------|---------|
-| `0` | Score ≥ threshold (or no threshold set) |
-| `1` | Score below threshold, nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted, a `--baseline` regression, or a runtime error |
-| `2` | Usage / invalid-flag error |
-
-### Operators
-
-Run `mutineer --list-operators` to see them. Default (Tier 1): `arithmetic`,
-`comparison`, `boolean_connector`, `boolean_literal`, `statement_removal`.
-Available but off by default (Tier 2, enable via `--operators`): `return_nil`,
-`literal_mutation`, `condition_negation`, `string_literal`, `regex`,
-`collection_method`.
-
-## Rails apps
-
-Rails code needs its environment booted before the suite runs, so point Mutineer
-at your app with `--rails` and run it inside the project's bundle:
-
-```sh
-RAILS_ENV=test bundle exec mutineer run \
-  app/models/order.rb --test test/models/order_test.rb --rails
-```
-
-`--rails` boots `config/environment` once in the parent process (every mutant
-then forks and inherits it), defaults `--strategy` to `redefine` (surgical — it
-avoids reloading files into the app tree), and reconnects ActiveRecord in each
-fork so the database connection is fork-safe. Use `--boot FILE` to boot a
-different entry point. Boot mode requires at least one `--test` file and is
-coverage-guided — each mutant runs only the test files that exercise its line
-(coverage is captured by forking the booted app, then cached).
-
-Add Mutineer to your Gemfile's test group:
+Rails: add to your `Gemfile` test group:
 
 ```ruby
 gem "mutineer", group: :test, require: false
 ```
 
-### Faster, parallel-safe Rails (the `--daemon` backend)
-
-`--rails` boots your app once but runs mutants **serially** — parallel `--jobs`
-under Rails is unsafe, because every worker shares one test database and clobbers
-the others' fixtures. `--daemon` fixes both: it boots the app once in a persistent
-helper and forks per mutant, and gives **each parallel worker its own database**,
-so `--jobs N` is safe and its verdicts are proven identical to a serial run.
+Install, create `.mutineer.yml`, and check one model:
 
 ```sh
-RAILS_ENV=test bundle exec mutineer run \
-  app/models/order.rb --test test/models/order_test.rb \
-  --rails --daemon --jobs 4
+bundle install
+RAILS_ENV=test bundle exec mutineer init --rails
+RAILS_ENV=test bundle exec mutineer run app/models/order.rb --rails
 ```
 
-- **One boot, forked per mutant** — restores the shared-boot speed.
-- **Coverage-guided** — each mutant runs only its covering tests (like `--rails`);
-  a mutant on an uncovered line is `no_coverage`, so the score stays comparable to
-  the in-process `--rails` score.
-- **Safe `--jobs N`** — each worker routes to its own copy of the test database, so
-  parallel verdicts equal serial (no fixture cross-talk).
-- **One backend at a time** — `--daemon` can't be combined with `--test-command`
-  (choose one), and it needs an app to boot (`--rails` or `--boot`).
+Without `--test`, `app/models/order.rb` pairs with `test/models/order_test.rb` or `spec/models/order_spec.rb`.
+A concern at `app/models/concerns/storage/totaled.rb` pairs with `test/models/concerns/storage/totaled_test.rb` or an unclaimed split test such as `test/models/concerns/storage/totaled_bytes_test.rb`.
+With no test there, it pairs with `test/models/storage/totaled_test.rb`, an unclaimed split test such as `test/models/storage/totaled_bytes_test.rb`, `test/models/storage/test_totaled.rb`, or `spec/models/storage/totaled_spec.rb`.
+A pack source such as `packs/catalog/app/models/item.rb`, with no test by those rules, pairs by the same rules inside its pack, such as `packs/catalog/test/models/item_test.rb`.
+See [Quick start](https://github.com/davidteren/mutineer/blob/main/docs/quick-start.md).
 
-Status: **SQLite** today (hermetic, CI-proven). **Postgres** per-worker
-provisioning is in progress (#34/#35); until it lands, use `--daemon` with a
-SQLite test database, or drop `--jobs` to run serially on other adapters.
+## Documentation
 
-### Apps on Ruby < 3.4
+| Guide | What it covers |
+|-------|----------------|
+| [Quick start](https://github.com/davidteren/mutineer/blob/main/docs/quick-start.md) | Install, run, fix a survivor |
+| [First run to steady state](https://github.com/davidteren/mutineer/blob/main/docs/getting-started.md) | One file through changed-code CI |
+| [Reading results](https://github.com/davidteren/mutineer/blob/main/docs/results.md) | Reports, survivors, suppression, mutant ids, kill matrix |
+| [Set up Rails, the daemon, and databases](https://github.com/davidteren/mutineer/blob/main/docs/rails-setup.md) | Rails, daemon, databases, Spring, Bootsnap, Ruby < 3.4 |
+| [Roll out on a Rails app](https://github.com/davidteren/mutineer/blob/main/docs/rails.md) | Four stages from model to CI gate |
+| [CI: changed code and baselines](https://github.com/davidteren/mutineer/blob/main/docs/ci.md) | `--since`, `--baseline`, reusing main's coverage map on pull requests, Action inputs, timeouts |
+| [CLI reference](https://github.com/davidteren/mutineer/blob/main/docs/cli.md) | Flags, defaults, `.mutineer.yml` |
+| [Comparison](https://github.com/davidteren/mutineer/blob/main/docs/comparison.md) | Mutineer, Mutant, other Ruby tools, fit-check prompt |
+| [AI agents and CI](https://davidteren.github.io/mutineer/agentic-coding.html) | Agent loop and CI recipes |
+| [JSON schema](https://davidteren.github.io/mutineer/json-schema.html) | Versioned report contract |
+| [STABILITY.md](https://github.com/davidteren/mutineer/blob/main/STABILITY.md) | Release guarantees |
 
-Mutineer's own process needs Ruby ≥ 3.4 (it parses with stdlib Prism), and the
-`--rails` path above boots your app *inside Mutineer's process* — so it can't run
-against an app pinned to an older Ruby (`ruby "3.1.6"` in the Gemfile), where the
-bundle rejects 3.4.
+## Is it production-ready?
 
-`--test-command` decouples the two: Mutineer stays on ≥ 3.4, but your suite runs
-as a **subprocess in your app's own runtime** (whatever Ruby its bundle resolves
-to). Run Mutineer with a 3.4+ Ruby and hand it the command that runs your tests:
+Check your database and framework before adding a CI gate.
+Mutineer requires Ruby 3.4 or later. In-process runs require Linux or macOS for forks.
+Plain Ruby projects without databases support parallel runs.
+In the Status column, `supported` means parallel runs work and `serial only` runs one mutant at a time.
+
+<!-- contract:support-matrix -->
+| Ruby | Database | Framework | Parallelism | Status |
+| --- | --- | --- | --- | --- |
+| 3.4 or later | SQLite file | Minitest | supported with `--daemon` | supported |
+| 3.4 or later | SQLite file | RSpec | not tested | not tested |
+| 3.4 or later | PostgreSQL | Minitest | supported with `--daemon` | supported |
+| 3.4 or later | PostgreSQL | RSpec | supported with `--daemon` | supported |
+| 3.4 or later | MySQL 8 | Minitest | supported with `--daemon` | supported |
+| 3.4 or later | MySQL 8 | RSpec | not tested | not tested |
+| 3.4 or later | MariaDB | Minitest | not tested | not tested |
+| 3.4 or later | MySQL 9 or later | Minitest | not tested | not tested |
+| 3.4 or later | SQLite in memory | Minitest | not supported | serial only |
+| 3.4 or later | SQLite in memory | RSpec | not supported | serial only |
+| 3.4 or later | more than one database | Minitest | one worker | serial only |
+| 3.4 or later | more than one database, Rails 7.1 or later, the extra ones in `shared_databases` | Minitest | supported with `--daemon` | supported, unless the test environment registers a pool for a shared database |
+| 3.4 or later | more than one database | RSpec | not tested | not tested |
+
+This matrix is for a Rails app on Ruby 3.4 or later. A plain Ruby project
+with no database runs in parallel with either framework.
+`not supported` means `--daemon` cannot run that cell; `not tested` means no CI
+job runs it. SQLite file means a database file, not `:memory:`.
+
+- `--rails` without `--daemon` is serial on every row. `--daemon` runs Minitest and RSpec.
+- MySQL older than 8.0 stops `--daemon`. MariaDB and MySQL 9 or later warn and run.
+- An app with more than one database runs one worker: `--daemon` isolates only the primary connection.
+  On Rails 7.1 or later, list the databases your tests never use in `shared_databases`, and the workers
+  run in parallel. CI tests that row on SQLite. See [More than one database](https://github.com/davidteren/mutineer/blob/main/docs/rails-setup.md#more-than-one-database).
+- Postgres worker databases are copied once at the start; MySQL 8 worker databases are created then and the rows copied.
+- A test that commits rows outside a transaction leaves them in that worker's
+  database, and the next mutant on that worker sees them. Rails parallel tests have the same limit.
+- RSpec: the first failed example with an Active Record connection or lock
+  error scores `errored`, on the same classes as Minitest
+  ([#347](https://github.com/davidteren/mutineer/issues/347)).
+  On Rails 8, `ConnectionNotDefined` is a code error and still scores `killed`.
+  On Rails 7.2 that case raises `ConnectionNotEstablished` and scores `errored`.
+  Other statement errors still score `killed`.
+
+Mutineer sets `PARALLEL_WORKERS=1`, so a `parallelize` call in `test_helper.rb` starts no Rails workers during a mutant run.
+See [Rails parallel tests, Spring, Bootsnap, and Redis](https://github.com/davidteren/mutineer/blob/main/docs/rails-setup.md#rails-parallel-tests-spring-bootsnap-and-redis).
+
+<!-- /contract:support-matrix -->
+
+Older Ruby apps use `--test-command`; Mutineer still requires Ruby 3.4 or later.
+This path uses one Mutineer worker and no coverage-based test selection by default; a wrapper can re-enable Rails test workers by setting `PARALLEL_WORKERS`.
+
+| Subprocess result | Score |
+|---|---|
+| Exit 1, normally | `killed` |
+| SimpleCov gate exit with a failing test | `killed` |
+| Other exit code | `error` |
+| Crash before a test fails | Can score `error` |
+| Only a SimpleCov gate fails, with its gate message, a passing summary, and at least as many summary lines as the clean run (at the start of a line, when the clean run's summary started one) | `survived` |
+| A SimpleCov gate stops a chain of suites: gate message, all tests passing, and fewer summary lines than the clean run (at the start of a line, when the clean run's summary started one) | `error` |
+
+See [Apps on Ruby < 3.4](https://github.com/davidteren/mutineer/blob/main/docs/rails-setup.md#apps-on-ruby--34)
+and release guarantees in [STABILITY.md](https://github.com/davidteren/mutineer/blob/main/STABILITY.md).
+
+## What is mutation testing?
+
+Mutation testing changes code to check whether your tests notice.
+Each changed copy is a **mutant**, such as replacing `>=` with `>` or `&&` with `||`.
+
+| Result | Meaning |
+|---|---|
+| **Killed** | A test failed and caught the change. |
+| **Survived** | All tests passed. Inspect the change for a test gap. |
+
+### A small example
+
+```ruby
+# lib/discount.rb
+class Discount
+  def rate(qty)
+    return 0.1 if qty >= 10
+    0
+  end
+end
+```
+
+Tests check quantities 1 and 50: 100% line coverage. Mutineer changes `>=` to `>`; both tests pass:
+
+```text
+lib/discount.rb
+  Discount#rate (discount.rb:3)
+  Operator: comparison  (>= -> >)
+  -     return 0.1 if qty >= 10
+  +     return 0.1 if qty > 10
+```
+
+No test checks exactly 10. Testing 10 kills the mutant. Run the example, tests and report in [Mutation testing, explained](https://davidteren.github.io/mutineer/learn.html).
+
+### Coverage and mutation testing
+
+| Check | What it shows |
+|---|---|
+| Line coverage | Which lines ran |
+| Mutation testing | Whether tests detect changes to those lines |
+
+Tests without assertions add coverage but kill mutants only when changes cause errors.
+This gap is common in rushed tests and tests written by AI agents.
+
+## How it works
+
+1. **Parse.** [Prism](https://github.com/ruby/prism), the Ruby parser, parses source files. Mutineer uses only the `prism` gem and the standard library.
+2. **Mutate.** Operators make one change per mutant. Mutineer parses each result again and skips invalid Ruby.
+3. **Map coverage and check unchanged tests.** Each test file runs with coverage to map lines to tests.
+   `.mutineer/coverage.json` caches the map. A method-body edit with no added or removed line recaptures the tests that cover that source; an added or edited test file recaptures that test. A class-body edit, a load-time method, a `--require` file, a project file the tests load, or any other project file that git lists as changed since the saved map, such as a view or a fixture, recaptures every test. So does any changed source in a `--daemon` run where the app's bundle has no `prism` gem. A fresh capture runs every
+   test alone; a failure stops the run. With a cached map, only the tests that cover the sources run again,
+   alone and together, because a mutant runs only those tests. Under `--since` (without `--only`), a reused
+   map checks only the tests of the sources that hold a mutant, so a red test outside that set does not stop
+   the run. When no test covers those sources, the wider set runs. A test that is captured (every test on a
+   fresh capture, or a test captured again) still runs alone, and its failure stops the run. In a standalone run, a line that runs only
+   while the source loads does not count as coverage of every test. The conventionally paired test still
+   covers that line. A `tests:` map entry does not count. With no conventionally paired test in the run,
+   every test still covers it. When a saved map exists but is not reused, a line on stderr says why. In CI, a pull request
+   can reuse the map that `main` saved: see [Reuse main's coverage map on pull requests](https://github.com/davidteren/mutineer/blob/main/docs/ci.md#reuse-mains-coverage-map-on-pull-requests).
+4. **Run each mutant in a fork.** The parent loads code once, including the app with `--rails`.
+   A source that needs other files loaded first can use `--boot` or `boot:`, or be listed after the file that loads them.
+   Without a boot file, `require:` files load after the sources.
+   Children run in parallel on Linux and macOS.
+   Each loads the changed file (`reload`) or replaces the changed method (`redefine`).
+   Only covering test files run: paired tests first, then fastest to slowest. In-process runs stop at the first failure unless `--matrix` requests every covering test. `--daemon` mutant runs always stop at the first failure: `--matrix` with `--daemon` exits 2.
+   The clean check and each mutant run share one seed: Minitest uses `SEED` or `1`, and a random RSpec order uses seed `1` unless the suite sets one. See the [CLI reference](https://github.com/davidteren/mutineer/blob/main/docs/cli.md#test-order).
+5. **Score.** A failing test kills the mutant; all tests passing means it survived.
+   Score: `killed / (killed + survived)`. In coverage-guided runs, timeouts, errors, and uncovered lines count as neither; `--test-command` has no coverage, so a mutant no test reaches survives.
+
+| Alternative backend | Changes to step 4 |
+|---|---|
+| `--daemon` | Boots Rails once in a persistent process; isolates each worker's test database |
+| `--test-command` | Runs tests in another Ruby subprocess; writes mutants to the real file, then restores it. Run the tests in a fixed order (`SEED=1 mutineer run ...` for Minitest, `--order defined` for RSpec, with no `--order rand` in `SPEC_OPTS`) |
+
+| At a glance | |
+|---|---|
+| Parser | Prism (1.2.0 or later, below 3). The `prism` gem is the one runtime dependency, installed with Mutineer |
+| Ruby | 3.4 or later; older apps use `--test-command` |
+| Operators | 22 (5 by default, 17 opt-in) |
+| Isolation | One fork per mutant on Linux and macOS |
+| Report formats | human, JSON (versioned schema), HTML |
+
+## Usage
 
 ```sh
-RAILS_ENV=test mutineer run app/models/order.rb \
-  --test test/models/order_test.rb \
-  --test-command "bundle exec rails test %{files}"
+mutineer run <source...> [--test <test>...] [options]
+mutineer init [--rails] [--force]
+mutineer triage REPORT.json --reason TEXT (--id ID ... | --all)
+mutineer migrate <source...> [--dry-run] [--operators LIST]
+mutineer matrix merge REPORT.json...
+mutineer config cache_dir|baseline [run options]
 ```
 
-- **`%{files}`** is required; it expands to the `--test` paths as separate
-  arguments (a path with a space stays one argument — there is no shell).
-- **Environment:** vars like `RAILS_ENV` / `DATABASE_URL` set on the Mutineer
-  command are inherited. Mutineer **unsets** `BUNDLE_*`, `GEM_*`, `RUBY*`,
-  `RBENV_VERSION`, `ASDF_RUBY_VERSION`, and `RBENV_DIR` in the child (so
-  Mutineer's own Ruby cannot pin the suite), and drops version-manager
-  **version bins** (e.g. `~/.rbenv/versions/3.4.x/bin`) from `PATH`, then
-  prepends rbenv/asdf shims when a pin was scrubbed. Do not rely on
-  `RBENV_VERSION=…` on the Mutineer command for the suite; use `.ruby-version`
-  or a wrapper. Don't put `KEY=val` prefixes *inside* `--test-command` (no shell;
-  that would be treated as the program name).
+`mutineer triage REPORT.json --reason TEXT` prints `ignore:` entries and does not edit files.
+`--id ID` selects one survivor. Repeat `--id` for several. `--all` selects every survivor.
+A copy id selects that survivor and every id in its `copies`.
+Paste every entry. An entry ignores only its own id.
 
-#### Under a version manager (rbenv / asdf / chruby)
+`mutineer matrix merge REPORT.json...` merges the `--format json` reports of `--matrix` runs over different sources, such as split CI jobs, into one kill matrix. It prints JSON with the kill counts, blind tests and redundant tests that one `--matrix` run over all those mutants would report, with no score or run totals: its `summary` holds only `id_format`. The reports must come from the same code and tests; Mutineer cannot check that yet ([#732](https://github.com/davidteren/mutineer/issues/732)). A report whose matrix has no rows, such as a `--since` run with nothing to test, adds nothing. It exits 2 when two reports share a mutant or one report lists a mutant twice, when a report has no matrix, or when a report is merged or malformed. See [Merged kill matrix](https://davidteren.github.io/mutineer/json-schema.html#merged-matrix).
 
-Automatic scrub targets **rbenv** and **asdf** (shims + version bins). **chruby**
-has no shims: Mutineer still strips `…/rubies/…/bin` so it cannot leave Mutineer's
-Ruby pinned, but you need a wrapper that sources chruby and selects the app
-version. If the smoke check still reports a **Ruby version mismatch**, wrap the
-suite. Example rbenv wrapper (`bin/mutineer-test` in the app):
+`migrate --dry-run` lists `ignore:` entries that match no mutant in the sources and operators you pass. It writes nothing and exits 1 when any entry matches nothing. Run it over every source. `run` warns once for each such entry in that run, lists the ids under `summary.unmatched_ignores`, and still exits 0. `--since` does not warn about an entry whose mutant sits outside the diff. A run of some files warns only about entries those files and operators do not match. A source you passed that has no paired test is skipped, but its mutants still count for ignore matching, so `run` and `run --dry-run` agree; they stay out of the score and cannot fail `--threshold` (see [unpaired counts](https://github.com/davidteren/mutineer/blob/main/docs/json-schema.md)). `--only` skips the check. See [Mutant ids](https://github.com/davidteren/mutineer/blob/main/docs/results.md#mutant-ids).
+
+### Options
+
+Full flags, defaults, and `.mutineer.yml` keys: [CLI reference](https://github.com/davidteren/mutineer/blob/main/docs/cli.md).
+
+| Flag | Meaning |
+|------|---------|
+| `--test PATH` | Test file, directory, or quoted glob. Repeat the flag. Omit it to pair tests by convention and apply any `tests:` map. Unmatched sources are skipped and counted in the report. |
+| `--threshold FLOAT` | Exit 1 when the score is below FLOAT, or when nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted (default: 0 = off) |
+| `--since REF` | Mutate only lines changed since git `REF`, such as `origin/main` |
+| `--[no-]since-paired-tests` | With `--since`, run only the tests paired with the sources that have a mutant on a changed line (in-process and `--daemon`; off by default). Not with `--test`, `--test-command`, `--baseline`, or `--coverage-from` on an in-process `--rails` or `--boot` run |
+| `--baseline FILE` | Exit 1 for new survivors, or score drops on full runs, against a prior JSON report from a full run |
+| `--rails` | Boot `config/environment` once; serial without `--daemon` |
+| `--boot FILE` | Require this file once before the sources. An app entry point, or a gem's `lib/<name>.rb`. `require:` files load after this file |
+| `--[no-]daemon` | Enable or disable daemon; isolated worker databases |
+| `--jobs N` | Worker count; default: one per CPU |
+| `--format human\|json\|html` | Report format; default: human |
+| `--dry-run` | List mutants without running tests. With `--format json`, print them with their ids |
+| `--capture-only` | Build and save the coverage map for every source; run no mutant and write no report (1.13.0) |
+
+### Exit codes
+
+<!-- contract:exit-codes -->
+| Code | Meaning |
+|------|---------|
+| `0` | Score ≥ threshold (or no gate) **and** no baseline regression. |
+| `1` | Score below `--threshold`, OR nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted, OR a `--baseline` regression, OR a runtime error, including a boot, source or `require:` file that raises while loading (except an in-process `--since` run with no mutant on a changed line, which checks that those files exist but does not load them). |
+| `2` | Usage / invalid-flag error, including a mistyped flag, a bad path (such as a missing `--boot` or `require:` file), or an unreadable baseline. |
+<!-- /contract:exit-codes -->
+
+### Operators
+
+List with `mutineer --list-operators`. Enable specific operators with `--operators`.
+
+| Group | Operators |
+|---|---|
+| Tier 1 (default) | `arithmetic`, `comparison`, `boolean_connector`, `boolean_literal`, `statement_removal` |
+| Tier 2 (opt-in) | `return_nil`, `literal_mutation`, `condition_negation`, `string_literal`, `regex`, `collection_method`, `safe_navigation`, `range`, `negation_removal`, `chain_link`, `call_to_receiver`, `operand_removal`, `array_literal`, `condition_true`, `condition_false`, `operator_assignment`, `rescue_body` |
+
+The default operators give no mutant to some methods, such as a method whose body is one `if` with a `rescue`.
+The report counts these methods on its `No mutants:` line. `--dry-run --verbose` and the JSON report list them.
+A method listed there is not proven tested. For a method with an `if`, `unless`, ternary or modifier condition,
+add `condition_true` and `condition_false` to force its branches. They do not help an empty method or a `case`.
+The `--operators` list replaces the default set, so name the default operators too:
 
 ```sh
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-unset GEM_HOME GEM_PATH RUBYLIB RUBYOPT BUNDLE_GEMFILE BUNDLE_BIN_PATH BUNDLER_VERSION
-export RBENV_VERSION="$(cat .ruby-version 2>/dev/null || true)"
-export RAILS_ENV="${RAILS_ENV:-test}"
-export PATH="${HOME}/.rbenv/shims:${PATH}"
-exec bundle exec rails test "$@"
+mutineer run lib --operators arithmetic,comparison,boolean_connector,boolean_literal,statement_removal,condition_true,condition_false
 ```
 
-```sh
-# Mutineer on 3.4+; suite on the app's Ruby via the wrapper
-mutineer run app/models/order.rb \
-  --test test/models/order_test.rb \
-  --test-command "bin/mutineer-test %{files}"
-```
-
-Mutineer also surfaces a targeted smoke-check message when Bundler prints
-`RubyVersionMismatch`, instead of only blaming DB/migrations.
-
-Tradeoffs — this path is correct but not free:
-
-- **Slower:** your app re-boots for every mutant (no shared boot yet).
-- **No coverage narrowing:** every mutant runs the *full* `--test` set, so the
-  score is an **upper bound and not comparable to an in-process (`--rails`)
-  score** — uncovered mutants count as survivors, and an infrastructure failure
-  is scored as a kill. Mutineer prints this caveat on every run and aborts up
-  front (a "smoke check") if your unmutated suite isn't green.
-- **Reload strategy only** (`--strategy redefine` is rejected on this path) and
-  **serial** (`--jobs` is forced to 1). For apps on Ruby ≥ 3.4, `--daemon` gives
-  safe parallelism instead (see [the daemon backend](#faster-parallel-safe-rails-the---daemon-backend)).
-
-## Suppressing equivalent mutants
-
-Some mutants are equivalent (behaviour-identical) and survive forever — keeping a
-file off 100%. Suppress them so the score and `--threshold` gate stay meaningful:
-
-- **Inline:** `some_line # mutineer:disable-line` (or scope it: `# mutineer:disable-line comparison`).
-- **Config:** a `.mutineer.yml` `ignore:` list of stable mutant ids. Each survivor's
-  `id` is printed in the JSON report, so copy it straight into `ignore:`.
-
-Suppressed mutants are excluded from the score (so 100% becomes reachable).
-
-## CI gating
-
-Store a JSON run as a baseline, then fail the build only when a PR makes things
-worse:
-
-```sh
-mutineer run app/ --baseline .mutineer/baseline.json   # exit 1 on NEW survivors or a score drop
-```
-
-`--baseline` reports which survivors are new (by stable id) and any score drop. It
-combines with `--threshold` (the worse of the two sets the exit code). Pass a
-directory (or several sources) to audit a whole layer in one boot — tests are
-auto-paired by convention and the report breaks down per source.
-
-### GitHub Action
-
-This repo ships a composite action (`action.yml`) that wraps the CLI for CI:
-
-```yaml
-- uses: actions/checkout@v4
-  with: { fetch-depth: 0 }        # --since needs full history
-- uses: ruby/setup-ruby@v1
-  with: { ruby-version: "3.4", bundler-cache: true }
-- uses: davidteren/mutineer@v0
-  with:
-    sources: app/
-    since: origin/${{ github.base_ref }}
-    baseline: .mutineer/baseline.json
-    threshold: "90"
-```
+For a `rescue` clause, add `rescue_body`. It replaces each `rescue` body with `nil`, even a one-statement body,
+and turns `x rescue y` into `x rescue nil`. `return_nil` also reaches a method with a def-level `rescue`:
+it gives `nil` for the final expression of the body (or of the `else` clause when there is one) and of each `rescue` clause (#418). A final explicit `begin ... end` block gets the same treatment (#470).
 
 ## For AI agents & pipelines
 
-Mutineer is built for programmatic use — versioned JSON, stable mutant ids,
-structured exit codes, and diff-scoped runs. See:
+Use versioned JSON, structured exit codes, and runs scoped to changed lines.
+[Mutant ids](https://github.com/davidteren/mutineer/blob/main/docs/results.md#mutant-ids) survive unrelated edits.
 
-- **AI agents & CI recipes** — the agent inner-loop and CI-gate recipes (and how
-  to avoid infinite loops on equivalent mutants):
-  [rendered](https://davidteren.github.io/mutineer/agentic-coding.html) ·
-  [source](docs/agentic-coding.md)
-- **JSON schema reference** — the `--format json` schema and its versioning
-  contract:
-  [rendered](https://davidteren.github.io/mutineer/json-schema.html) ·
-  [source](docs/json-schema.md)
+<a id="mutant-ids"></a><a id="suppressing-equivalent-mutants"></a><a id="apps-on-ruby--34"></a>
+Mutant ids and equivalent-mutant suppression moved to [Reading results](https://github.com/davidteren/mutineer/blob/main/docs/results.md). Apps on Ruby < 3.4 moved to [Rails setup](https://github.com/davidteren/mutineer/blob/main/docs/rails-setup.md#apps-on-ruby--34).
 
-## Configuration
+| Resource | Links and use |
+|---|---|
+| AI agents & CI recipes | [rendered](https://davidteren.github.io/mutineer/agentic-coding.html) · [source](https://davidteren.github.io/mutineer/agentic-coding.md): agent loops, CI gates, avoiding equivalent-mutant loops |
+| JSON schema reference | [rendered](https://davidteren.github.io/mutineer/json-schema.html) · [source](https://davidteren.github.io/mutineer/json-schema.md): `--format json` schema and versioning |
+| Ruby API (YARD) | [https://davidteren.github.io/mutineer/api/](https://davidteren.github.io/mutineer/api/): shipped classes |
+| Agent skill | [`skills/mutineer/SKILL.md`](https://github.com/davidteren/mutineer/blob/main/skills/mutineer/SKILL.md): installation, agent loop, exit codes |
 
-Mutineer reads an optional `.mutineer.yml` from the project root (nearest one,
-walking up). CLI flags override config; config overrides defaults.
+Install the skill with either command:
 
-Sources are positional CLI arguments and test files come from `--test`; the
-config file accepts these keys: `operators`, `threshold`, `jobs`, `only`,
-`require` (extra files to load before mutating), `boot`/`rails`, and
-`test_command` (the external-runtime suite command — see
-[Apps on Ruby < 3.4](#apps-on-ruby--34)).
+- `gh skill install davidteren/mutineer mutineer`
+- `npx skills add davidteren/mutineer --skill mutineer`
 
-```yaml
-# .mutineer.yml
-operators: [arithmetic, comparison, boolean_connector, boolean_literal, statement_removal]
-threshold: 90
-jobs: 4
-require:
-  - config/environment
-```
-
-Coverage results are cached in `.mutineer/coverage.json` (digest-keyed; rebuilt
-automatically when sources change). Add `.mutineer/` to your `.gitignore`.
+**Mutineer 1.8.0 and later** bundle the skill and offer
+[ Rails Hyperdrive](https://github.com/rails-hyperdrive/rails-hyperdrive) companion installation.
+For Rails apps bundling Mutineer, `bin/rails hyperdrive:init` installs it to `.claude/skills/mutineer/SKILL.md`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/davidteren/mutineer/blob/main/LICENSE).

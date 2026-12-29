@@ -1,28 +1,26 @@
 # Mutineer for AI agents & CI pipelines
 
-Line coverage tells you which code *ran* under test. It says nothing about whether your tests would
-*notice if that code broke*. Mutation testing closes exactly that gap — and that gap is where
-AI-generated code and AI-generated tests are weakest: tests that execute and pass, but assert nothing
-meaningful ("coverage theater").
+Line coverage shows which code ran. Mutation testing checks whether tests catch
+a change to that code. Use Mutineer to give an AI coding agent concrete test gaps
+to review, or to check test quality in CI.
 
-Mutineer is built for programmatic use: a **versioned JSON contract**
-([schema](./json-schema.md)), **structured exit codes**, **diff-scoped runs** (`--since`), a **hard gate**
-(`--threshold`), and **delta gating** (`--baseline`). This page shows how to wire it into an agent loop
-and into CI.
+Mutineer provides [JSON reports](./json-schema.md), exit codes, checks on changed
+lines (`--since`), a minimum score (`--threshold`), and comparison with a saved
+report (`--baseline`). This guide shows how to use them with agents and CI.
 
 ## The agent inner loop
 
-A coding agent that writes code *and* tests can use Mutineer as an objective "are these tests any good?"
-oracle, closing the loop with a concrete stopping condition:
+An agent can use surviving mutants to find tests that need work. Review each
+change against the intended behaviour before asking the agent to add a test:
 
-1. Agent edits code + tests on a branch.
+1. Edit code and tests on a branch. Fetch `origin/main` before using it below.
 2. Run Mutineer on the diff, as JSON:
 
    ```sh
-   mutineer run app/ --since origin/main --format json --output .mutineer/run.json
+   mutineer run app/ --since origin/main --threshold 90 --format json --output .mutineer/run.json
    ```
 
-3. Parse `survivors[]`. Each entry carries a ready-made `diff` and a stable `id`. For each survivor, feed
+3. Parse `survivors[]`. Each entry carries a ready-made `diff` and an `id`. Unrelated edits can preserve the id; file moves, renames, project-root changes, and changes to repeated-name or repeated-mutation order can change it. See [Mutant ids](https://github.com/davidteren/mutineer/blob/main/docs/results.md#mutant-ids). For each survivor, feed
    the agent a prompt like:
 
    > This change to `{subject}` (`{file}:{line}`) was **not** caught by any test:
@@ -31,32 +29,103 @@ oracle, closing the loop with a concrete stopping condition:
    > ```
    > Write or strengthen a test so it fails under this change.
 
-4. Re-run. Stop when `summary.survived == 0` (or `summary.score >= target`).
+4. Re-run. Accept the result only when this run exits `0`, `summary.score` is not `null`,
+   and `summary.score >= 90`. If every scored mutant must be killed, also require `summary.survived == 0`.
+   Mutineer 1.7.0 and earlier gate on the rounded score, so a run just below the threshold can
+   still exit `0`. On those versions, also require
+   `summary.killed * 100 >= 90 * (summary.killed + summary.survived)`.
 
-`--since` keeps each iteration fast by mutating only the lines the agent just touched. Genuinely
-equivalent mutants (which can never be killed) should be suppressed so the loop terminates — see
-**Avoiding infinite loops** below.
+Keep `fail_fast` disabled (the default). If the active `.mutineer.yml` sets it to
+`true`, temporarily change that value to `false` for the loop. Restore the original
+value when the loop ends, before committing. A fail-fast run is partial,
+and its score and exit code do not cover the full scope.
+
+```yaml
+# .mutineer.yml, during the loop
+fail_fast: false
+```
+
+Or turn it off for one run without editing the file:
+
+```sh
+mutineer run lib --no-fail-fast
+```
+
+Zero survivors alone is not success: an empty or fully suppressed scope, or a run
+with no usable verdicts, also has zero survivors. If the score is null, stop and
+report “no score”. Check `no_coverage[]` for test gaps and `no_verdict[]` for
+harness failures, and fix them before starting a new run. Also check `summary.unpaired_mutants` (Mutineer 1.9.0 or later). Above 0, a source with no paired test was skipped. Its mutants are not in the score or in `no_verdict[]`, so they cannot fail `--threshold`. They count in the unrun-share warning on stderr, except under `--fail-fast`. `unpaired_sources[]` names each skipped source. Add a test for each entry whose `mutants` is above 0, then run again. `--test` replaces pairing, so if you pass it, list every test file, the new ones included. Under `--since`, an entry with `mutants` 0 has no mutant on a changed line. Also look for an entry whose `mutants` is `null`. That count failed, and `summary.unpaired_mutants` leaves it out. Report that run as incomplete. Do not accept it. A
+positive threshold fails when nothing can be scored and something broke, or when
+more than one mutant has no verdict and they exceed 10% of those attempted; it
+does not require zero errors. Keep the threshold in the command equal to your target.
+
+An empty run (`summary.total` is 0) exits 0 in 1.x and prints a warning on stderr. Treat it as "no score". Pass `--allow-empty` only when an empty run is expected. A `--since` run whose changes hold no mutable code says "nothing to test in the changes since REF"; that is a valid success. Warnings that start with `mutineer:` or `[mutineer]` also go to stderr: the empty-run warning, "did you mean" hints, notes about Mutineer 2.0, the count of errored mutants, and a notice that a `PARALLEL_WORKERS` value you set was replaced with 1.
+
+Progress lines go to **stderr**; do not merge streams (`2>&1`) when parsing JSON from
+stdout — prefer `--output FILE` and read the file.
+
+`--since` limits each run to changed lines. Review equivalent mutants as described
+in **Avoiding infinite loops** below.
 
 ## CI gate: fail a PR only when it makes things worse
 
-Store a JSON run as a baseline, then gate PRs on regressions rather than an absolute bar (which lets a
-team adopt Mutineer on a legacy suite without fixing everything first):
+Save a full JSON report from the default branch as a baseline. Compare pull
+requests with that report to catch new survivors while you improve existing tests.
+For this workflow, leave `baseline:` and `only:` unset in `.mutineer.yml`.
+Pass the baseline only in the pull request command or Action input. This keeps
+refreshes independent of the old report and prevents a hidden subject filter.
+Keep the source, test, and operator settings the same in both runs.
+The examples use `app/` and the default cache directory, `.mutineer`. Use the
+same sources, explicit test files, and operators as your CI gate. If `cache_dir`
+is different, replace `.mutineer` in every example path with that directory:
 
 ```sh
-# On main, refresh the baseline (e.g. nightly) and commit/cache it:
-mutineer run app/ --format json --output .mutineer/baseline.json
-
-# On a PR:
-mutineer run app/ --since origin/main --baseline .mutineer/baseline.json --format json
+# On main, write a candidate without replacing the saved baseline:
+mutineer run app/ --no-since --no-fail-fast --format json --output .mutineer/baseline-candidate.json
 ```
 
-`--baseline` exits `1` on any **new** survivor (matched by stable `id`, so it survives unrelated edits) or
-a **score drop** (`--baseline-epsilon` tolerates float jitter). Combine with `--threshold` to enforce an
-absolute floor too — the worse of the two gates wins.
+Use a separate output path to preserve the saved report for review. An output
+path that names a baseline being compared exits `2` before a real run.
+
+Keep the saved baseline if the command exits `1` or `2`. Before replacing it,
+require exit `0`, a non-null `summary.score`, and no `no_verdict[]` entries.
+Confirm the full intended scope ran, with `fail_fast` disabled and neither
+`--only` nor an `only:` configuration filter. Review the candidate's survivors, then copy it and commit or cache the
+saved baseline:
+
+```sh
+cp .mutineer/baseline-candidate.json .mutineer/baseline.json
+```
+
+Leave `only:` unset throughout these checks. On a pull request, compare against
+the saved file:
+
+```sh
+mutineer run app/ --since origin/main --baseline .mutineer/baseline.json --no-fail-fast --format json
+```
+
+`--baseline` exits `1` if it finds a new survivor or a lower score.
+It matches survivors by `id`; file moves and renames can change ids.
+`--baseline-epsilon` allows a small score difference. With `--since`, only new
+survivors fail the baseline check: a score for changed lines is not comparable
+to a full-run score. Add `--threshold` to enforce a minimum score as well.
+
+Run a full scan on the pull request whenever tests change, including when source
+code changes too. A scoped check cannot detect weaker tests for unchanged source
+lines. Compare the PR's full run with the full baseline:
+
+```sh
+mutineer run app/ --no-since --baseline .mutineer/baseline.json --no-fail-fast --format json
+```
+
+Keep a full scan on the default branch to refresh the baseline. That scan does
+not check a pull request's changed tests before merge.
 
 ### GitHub Action
 
-This repo ships a composite action (`action.yml`). Minimal PR gate:
+The GitHub Action runs Mutineer and reports the result. This example requires
+`.mutineer/baseline.json` from a full run on the default branch. Commit that file
+or restore it before the Mutineer step. Omit `baseline` until it exists.
 
 ```yaml
 # .github/workflows/mutation.yml
@@ -68,17 +137,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0          # --since needs full history
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
           bundler-cache: true
-      - uses: davidteren/mutineer@main
+      - uses: davidteren/mutineer@v1
         with:
           sources: app/
-          since: origin/${{ github.base_ref }}
+          since: none
           baseline: .mutineer/baseline.json
+          extra-args: "--no-fail-fast"
           threshold: "90"
           output: .mutineer/pr.json
       - uses: actions/upload-artifact@v4
@@ -88,15 +156,25 @@ jobs:
           path: .mutineer/pr.json
 ```
 
+This workflow runs a full scan on every pull request, so it checks test changes
+without a workflow edit for each PR. A full scan can take longer than a scan of
+changed source lines.
+
+On `pull_request` events, omitting `since:` normally scans changed source lines
+against the PR's base commit. The Action tries the base branch tip if needed. If
+neither base resolves, it warns and supplies no `--since` override; any `since:`
+setting in `.mutineer.yml` can still apply. `since: none` forces a full scan.
+
 For a Rails app, add `rails: true` and `use-bundler: true` (boot mode needs the app's own bundle):
 
 ```yaml
-      - uses: davidteren/mutineer@main
+      - uses: davidteren/mutineer@v1
         with:
           sources: app/models/order.rb
           rails: true
           use-bundler: true
-          since: origin/${{ github.base_ref }}
+          extra-args: "--no-fail-fast"
+          since: none
 ```
 
 See `action.yml` for all inputs (`operators`, `framework`, `strategy`, `jobs`, `extra-args`, …) and the
@@ -104,28 +182,40 @@ See `action.yml` for all inputs (`operators`, `framework`, `strategy`, `jobs`, `
 
 ## Avoiding infinite loops: equivalent mutants
 
-Some mutants are semantically identical to the original and can **never** be killed by any test. In an
-unattended agent loop these would never clear, so suppress them explicitly:
+An equivalent mutant has the same behaviour as the original for all valid inputs.
+No test can catch it. After review, ignore it and record the reason:
 
-- **Inline:** `# mutineer:disable-line [operators]` on the offending source line.
-- **Config:** add the survivor's stable `id` (printed in the JSON report) to `.mutineer.yml`:
+- **Inline:** `# mutineer:disable-line arithmetic -- count is an integer` suppresses every arithmetic mutant on that source line. Review all of them before adding the marker. To ignore only one reviewed mutant, use its `id` in the configuration instead.
+- **Config:** add the survivor's `id` (printed in the JSON report; it includes the file path) to `.mutineer.yml`:
 
   ```yaml
   ignore:
-    - 9f2a1c4b7e0d   # Calculator#scale — equivalent under `comparison`
+    - id: 9f2a1c4b7e0d
+      reason: "count * 1 and count / 1 are equal for integer counts"
   ```
 
-Suppressed mutants leave the score entirely (so 100% stays reachable) and appear under the JSON `ignored[]`
-key for auditing. An agent should treat a survivor it cannot kill after N attempts as a candidate for
-human review / suppression rather than looping forever.
+Replace the required `id` with the survivor's id from your report. The `reason`
+is optional; write your own explanation or omit that field. Ignore mappings and
+`mutineer triage` require Mutineer 1.7 or later in every environment that reads
+the configuration. For the GitHub Action, check the resolved gem version selected
+by `version:`. With `use-bundler: true`, check Mutineer in `Gemfile.lock` instead.
+Older versions do not apply mapping entries and do not warn, so the named mutant
+is not ignored. When a survivor lists `copies`, add an entry for each of
+those ids too. On a later run that mutant is in `ignored[]`, and `copies`
+there names the same ids. Add any of them that are still missing. An entry
+ignores only its own id. Ignored mutants are excluded from the score and
+listed in `ignored[]`. Set an attempt limit for the agent, then ask a person to review
+unresolved survivors. Failed attempts alone do not prove that a mutant is equivalent.
 
 ## Reading exit codes in a pipeline
 
-| Code | Pipeline action |
-|------|-----------------|
-| `0` | Pass — score ≥ threshold and no baseline regression. |
-| `1` | Fail the check — tests are too weak (below threshold), the run did not complete (nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted), or a regression was introduced. Tell them apart with `summary.score`, `summary.no_verdict / summary.attempted`, and `baseline.regressed`. |
-| `2` | Fail the *job* differently — this is a misinvocation (bad flag/path), not a test-quality signal. |
+<!-- contract:exit-codes -->
+| Code | Meaning |
+|------|---------|
+| `0` | Score ≥ threshold (or no gate) **and** no baseline regression. |
+| `1` | Score below `--threshold`, OR nothing could be scored and something broke, or more than one mutant produced no verdict and they exceed 10% of those attempted, OR a `--baseline` regression, OR a runtime error, including a boot, source or `require:` file that raises while loading (except an in-process `--since` run with no mutant on a changed line, which checks that those files exist but does not load them). |
+| `2` | Usage / invalid-flag error, including a mistyped flag, a bad path (such as a missing `--boot` or `require:` file), or an unreadable baseline. |
+<!-- /contract:exit-codes -->
 
 Branch on these directly; never scrape the human report. The JSON `summary` and `baseline` blocks carry
 the same facts for dashboards.
